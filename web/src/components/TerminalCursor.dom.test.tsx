@@ -41,6 +41,7 @@ beforeEach(() => {
   sockets.length = 0
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('WebSocket', StubWebSocket)
+  vi.stubGlobal('matchMedia', () => ({ matches: false }))
   vi.stubGlobal('fetch', () => new Promise(() => {}))
   vi.stubGlobal(
     'ResizeObserver',

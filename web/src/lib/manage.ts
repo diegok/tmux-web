@@ -92,6 +92,7 @@ export type ManageAction =
   | { verb: 'rename-window'; window: string; name: string }
   | { verb: 'label-pane'; pane: string; label: string }
   | { verb: 'zoom'; pane: string }
+  | { verb: 'answer'; pane: string; question: string; choice: string; number: number }
   | { verb: 'kill-session'; session: string }
   | { verb: 'kill-window'; window: string }
   | { verb: 'kill-pane'; pane: string }
@@ -170,6 +171,14 @@ export function manageRequest(action: ManageAction): ManageRequest {
       }
     case 'zoom':
       return { method: 'POST', url: `${PANES_URL}/${encodeId(action.pane)}/zoom`, body: null }
+    case 'answer':
+      return {
+        method: 'POST',
+        url: `${PANES_URL}/${encodeId(action.pane)}/answer`,
+        // The words as well as the number: the daemon sends the key only if they
+        // are still what is on the screen.
+        body: { question: action.question, choice: action.choice, number: action.number },
+      }
     case 'kill-session':
       return { method: 'DELETE', url: `${SESSIONS_URL}/${encodeId(action.session)}`, body: CONFIRM }
     case 'kill-window':
@@ -205,6 +214,8 @@ export function describeAction(action: ManageAction): string {
       return action.label === '' ? `clear the label on ${action.pane}` : `label ${action.pane}`
     case 'zoom':
       return `zoom ${action.pane}`
+    case 'answer':
+      return `answer ${action.number}`
     case 'kill-session':
       return `kill ${action.session}`
     case 'kill-window':

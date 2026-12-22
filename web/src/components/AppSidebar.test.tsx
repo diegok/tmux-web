@@ -185,7 +185,7 @@ function activeTags(markup: string): string[] {
  */
 function rowText(markup: string): { kind: 'command' | 'title'; tag: string; text: string }[] {
   const re =
-    /(<span[^>]*data-slot="badge"[^>]*>)([^<]*)<\/span>|(<span[^>]*class="row-line[^"]*"[^>]*>)<span>([^<]*)<\/span>/g
+    /(<span[^>]*data-slot="badge"[^>]*>)<span class="truncate">([^<]*)<\/span>|(<span[^>]*class="row-line[^"]*"[^>]*>)<span>([^<]*)<\/span>/g
   return [...markup.matchAll(re)].map((m) =>
     m[1] === undefined
       ? { kind: 'title' as const, tag: m[3], text: m[4] }
@@ -629,7 +629,7 @@ function branchChips(markup: string): string[] {
 
 /** What each branch chip says, in document order. */
 function branchText(markup: string): string[] {
-  return [...markup.matchAll(/<span[^>]*data-row-branch[^>]*>([^<]*)<\/span>/g)].map((m) => m[1])
+  return [...markup.matchAll(/<span[^>]*data-row-branch[^>]*><span class="truncate">([^<]*)<\/span>/g)].map((m) => m[1])
 }
 
 /**
@@ -763,9 +763,12 @@ describe('the branch chip', () => {
     expect(classesOf(pair.tag)).toContain('min-w-0')
     const chips = chipsIn(pair.inner)
     expect(chips).toHaveLength(2)
+    // On the text: a badge is a flex box, and one of those has no ellipsis.
+    expect(pair.inner.match(/<span class="truncate">/g)).toHaveLength(2)
+    // The branch gives way first, and keeps enough to be seen giving way.
+    expect(classesOf(chips[0])).toContain('min-w-0')
+    expect(classesOf(chips[1])).toEqual(expect.arrayContaining(['min-w-8', 'shrink-[999]']))
     for (const chip of chips) {
-      expect(classesOf(chip)).toContain('min-w-0')
-      expect(classesOf(chip)).toContain('truncate')
       // The one that matters: `Badge`'s base string is `shrink-0`, and a chip
       // that keeps it ignores the cap above entirely. Scoped to the pair -- the
       // tmux-active dot on this same line is `shrink-0` and always will be.

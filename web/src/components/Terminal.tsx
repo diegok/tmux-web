@@ -84,6 +84,7 @@ import {
   wtermThemeFor,
 } from '@/lib/terminalSettings'
 import { getLinesPerNotch } from '@/lib/scrollGain'
+import { touchOnly, withCtrl } from '@/lib/touchKeys'
 import { installSwipeScroll } from '@/lib/touchScroll'
 import { Transport } from '@/lib/transport'
 import type { TransportClose } from '@/lib/transport'
@@ -1946,7 +1947,7 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
   // leave keystrokes with nowhere to be noticed. They are refused one layer in,
   // by TerminalSession.write, which is what makes the pill below appear.
   const handleData = useCallback((data: string) => {
-    sessionRef.current?.write(data)
+    sessionRef.current?.write(withCtrl(data))
   }, [])
 
   const handleResize = useCallback((cols: number, rows: number) => {
@@ -1997,6 +1998,13 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
 
   const live = status.phase === 'ready'
 
+  // wterm takes the focus as it starts. On a touch screen that raises no
+  // keyboard, having come from no tap, and the page would think one is up.
+  const handleReady = useCallback((wt: { element: HTMLElement }) => {
+    const at = document.activeElement
+    if (touchOnly() && at instanceof HTMLElement && wt.element.contains(at)) at.blur()
+  }, [])
+
   // Focus once, when the terminal first goes live. Not on every reconnect: the
   // wterm instance and its DOM survive a dropped socket, so focus was never
   // lost, and stealing it back would yank the caret out of the command palette
@@ -2005,7 +2013,7 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
   useEffect(() => {
     if (live && !focused.current) {
       focused.current = true
-      focus()
+      if (!touchOnly()) focus()
     }
   }, [live, focus])
 
@@ -2021,6 +2029,7 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
           cursorBlink
           onData={handleData}
           onResize={handleResize}
+          onReady={handleReady}
           // Constant, for the reason given at `wtermTheme`.
           className="h-full w-full"
           // Inline, not in a stylesheet: @wterm/dom defines --term-font-family on
@@ -2127,7 +2136,7 @@ export function ConnectionPill({
     <div
       role="status"
       aria-live="polite"
-      className="bg-background/90 text-foreground absolute top-2 right-2 z-10 flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-sm backdrop-blur"
+      className="bg-background/90 text-foreground absolute top-[calc(0.5rem+var(--slid,0px))] right-2 z-10 flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-sm backdrop-blur"
     >
       <span
         className={`size-2 rounded-full ${phase === 'ended' || phase === 'gone' ? 'bg-muted-foreground' : 'bg-destructive animate-pulse'}`}

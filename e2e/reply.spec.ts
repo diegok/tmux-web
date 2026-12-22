@@ -253,7 +253,7 @@ test('the no-Return button leaves the line unsubmitted', async ({ page, tmuxWeb 
   await waitForShell(page, tmuxWeb, pane)
 
   await replyBox(page).fill('echo NOCR_JOI')
-  await page.getByRole('button', { name: 'No ⏎' }).click()
+  await page.getByRole('button', { name: 'Type only' }).click()
 
   await typeIntoPane(page, '""NED')
   const done = await status(page, tmuxWeb, pane)

@@ -94,7 +94,7 @@ export function TerminalSettingsPanel(): ReactElement {
       <fieldset className="grid gap-2">
         <legend className="mb-1.5 text-sm font-medium">Colours</legend>
         {TERMINAL_THEMES.map((option) => (
-          <label key={option.value} className="flex items-center gap-2 text-sm">
+          <label key={option.value} className="flex items-center gap-2 text-sm pointer-coarse:min-h-11">
             <input
               type="radio"
               name="terminal-theme"

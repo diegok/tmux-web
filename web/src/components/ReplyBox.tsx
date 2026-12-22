@@ -452,7 +452,7 @@ export function ReplyBox({
           onKeyDown={onKeyDown}
           placeholder={REPLY_PLACEHOLDER}
           aria-label="Reply to this pane"
-          className="max-h-32 min-h-8 resize-none py-1 font-mono text-sm"
+          className="max-h-32 min-h-8 pointer-coarse:min-h-11 resize-none py-1 font-mono text-sm"
         />
         <span className="text-muted-foreground px-0.5 text-[10px]">
           {replyHint(pane, discarded, bracketed)}
@@ -461,6 +461,7 @@ export function ReplyBox({
       <Button
         type="button"
         size="sm"
+        className="pointer-coarse:h-11"
         onClick={() => fire(true)}
         title={
           bracketed
@@ -480,10 +481,11 @@ export function ReplyBox({
         type="button"
         size="xs"
         variant="outline"
+        className="pointer-coarse:h-11"
         onClick={() => fire(false)}
         title="Send the text with no Return — for a y/n prompt or a single-key menu"
       >
-        No ⏎
+        Type only
       </Button>
     </div>
   )

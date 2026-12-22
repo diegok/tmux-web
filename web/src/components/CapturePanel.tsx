@@ -293,6 +293,11 @@ export interface CapturePanelBodyProps {
   onCopy: () => void
 }
 
+/** What the pane did last is the end of the capture, and what one opens it for. */
+function showEnd(el: HTMLPreElement | null): void {
+  if (el) el.scrollTop = el.scrollHeight
+}
+
 /**
  * The panel's contents, with no portal around them.
  *
@@ -389,6 +394,9 @@ export function CapturePanelBody({
         terminal's own, so the panel looks like the pane it came from.
       */}
       <pre
+        ref={showEnd}
+        // A new one per capture, so that each opens at its end.
+        key={capture?.capturedAt}
         className="bg-background text-foreground min-h-0 flex-1 overflow-auto rounded-md border p-2 font-mono text-xs leading-snug"
         style={{
           whiteSpace: 'pre-wrap',
@@ -511,7 +519,7 @@ export function CapturePanel({
         // of `inset-0` is deliberate and not redundant: an over-constrained box
         // drops `bottom`, so the panel is the *small* viewport tall and never
         // runs under a phone's toolbars.
-        className="inset-0 flex h-svh w-full max-w-none translate-x-0 translate-y-0 flex-col gap-3 rounded-none sm:max-w-none"
+        className="inset-0 flex h-svh max-h-none w-full max-w-none translate-x-0 translate-y-0 flex-col gap-3 rounded-none sm:max-w-none"
         // Decision 2. Without this Radix focuses the first tabbable child,
         // which on a phone is the soft keyboard this panel exists to avoid.
         onOpenAutoFocus={preventAutoFocus}

@@ -48,6 +48,15 @@ import { DevicesDialog, DeviceApiError, revokeDevice } from '@/components/Device
 import { TerminalSettingsDialog } from '@/components/TerminalSettingsDialog'
 import type { TerminalPhase } from '@/components/Terminal'
 import { setHeaderSettings, useHeaderSettings } from '@/lib/headerSettings'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -212,6 +221,7 @@ export function UserMenu({ connection, fetchImpl }: UserMenuProps) {
   const [identity, setIdentity] = useState<Identity | null>(null)
   const [devicesOpen, setDevicesOpen] = useState(false)
   const [terminalOpen, setTerminalOpen] = useState(false)
+  const [askingSignOut, setAskingSignOut] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -313,9 +323,9 @@ export function UserMenu({ connection, fetchImpl }: UserMenuProps) {
             <HeaderMenu />
             <AppearanceMenu />
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" disabled={signingOut} onSelect={() => void signOut()}>
+            <DropdownMenuItem variant="destructive" disabled={signingOut} onSelect={() => setAskingSignOut(true)}>
               <LogOut aria-hidden />
-              {signingOut ? 'Signing out…' : 'Sign out'}
+              {signingOut ? 'Signing out…' : 'Sign out…'}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -327,8 +337,55 @@ export function UserMenu({ connection, fetchImpl }: UserMenuProps) {
         onSignOut={signOut}
         fetchImpl={fetchImpl}
       />
+      <Dialog open={askingSignOut} onOpenChange={setAskingSignOut}>
+        <DialogContent className="sm:max-w-md">
+          <SignOutBody
+            device={device}
+            busy={signingOut}
+            onCancel={() => setAskingSignOut(false)}
+            // Closed either way: a failure is said in the footer, underneath.
+            onConfirm={() => void signOut().finally(() => setAskingSignOut(false))}
+          />
+        </DialogContent>
+      </Dialog>
       <TerminalSettingsDialog open={terminalOpen} onOpenChange={setTerminalOpen} />
     </SidebarMenu>
+  )
+}
+
+/**
+ * What signing out costs, before it is done: there is no signing back in from
+ * the browser, and on a phone the host may be a long way off.
+ */
+export function SignOutBody({
+  device,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  device: string
+  busy: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Sign out {device}?</DialogTitle>
+        <DialogDescription>
+          To come back, this browser will need a new link from another signed-in device, or from
+          the machine tmux-web runs on.
+        </DialogDescription>
+      </DialogHeader>
+      <DialogFooter>
+        <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="button" variant="destructive" disabled={busy} onClick={onConfirm}>
+          {busy ? 'Signing out…' : 'Sign out'}
+        </Button>
+      </DialogFooter>
+    </>
   )
 }
 

@@ -211,12 +211,18 @@ connections rather than only failing the next request.
   answering.
 
   Enter sends what you typed and a Return; `Shift+Enter` gives you another line;
-  the small `No ⏎` button sends the text on its own, which is what a `y/n`
+  the small `Type only` button sends the text on its own, which is what a `y/n`
   prompt or a single-key menu wants. The box cancels the pane's copy mode before
   the bytes land, because prose contains `q` and copy mode would eat the reply
   at the first one. Changing pane clears the draft and says so — the bytes
   follow the selection, and half a sentence meant for one agent must not arrive
   at another's prompt.
+- **On a phone, the keys its keyboard lacks.** While you type into the terminal a
+  row above the keyboard has Esc, Tab, Shift+Tab, Ctrl, the arrows and Enter;
+  Ctrl waits for the next key. An amber number in the header counts the agents
+  waiting for an answer elsewhere, and goes to the next one. When the pane you
+  are on is Claude asking a question, its choices are buttons; a tap is refused
+  if the question on the screen has changed since.
 - **Paste several lines and they arrive as several lines, not several turns.**
   A multi-line paste goes out wrapped in bracketed paste, which every one of
   the three agents asks for and honours — opencode even shows it as a

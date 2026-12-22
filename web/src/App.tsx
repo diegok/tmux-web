@@ -30,7 +30,7 @@
  * words for all of them.
  */
 
-import { CopySlash, MessageSquare, Plus, Search } from 'lucide-react'
+import { BellRing, CopySlash, MessageSquare, Plus, Search } from 'lucide-react'
 import { ThemeProvider } from 'next-themes'
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -56,6 +56,7 @@ import {
 } from '@/components/ReplyBox'
 import type { ReplyFrame } from '@/components/ReplyBox'
 import { Terminal } from '@/components/Terminal'
+import { TouchBar } from '@/components/TouchBar'
 import type { TerminalHandle, TerminalStatus } from '@/components/Terminal'
 import { Separator } from '@/components/ui/separator'
 import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar'
@@ -69,6 +70,9 @@ import { reportScrollTarget, scrollTargetFor } from '@/lib/scrollGain'
 import type { ManageAction, MenuIntent } from '@/lib/manage'
 import { deviceStorage } from '@/lib/storage'
 import { useTabBadge } from '@/lib/tabBadge'
+import { touchOnly } from '@/lib/touchKeys'
+import { answersFor, waitingAgents } from '@/lib/waiting'
+import type { Answer } from '@/lib/waiting'
 import {
   attachTarget,
   findPane,
@@ -298,16 +302,17 @@ export default function App() {
    * tap on the terminal is how a phone says it wants to.
    */
   const focusTerminal = useCallback(() => {
-    if (!window.matchMedia('(hover: none) and (pointer: coarse)').matches) term.current?.focus()
+    if (!touchOnly()) term.current?.focus()
   }, [])
 
   /** The terminal's place in the column, and the terminal in it. */
   const terminalFrame = useRef<HTMLDivElement>(null)
   const terminalBox = useRef<HTMLDivElement>(null)
+  const touchBar = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    const [frame, box] = [terminalFrame.current, terminalBox.current]
+    const [frame, box, bar] = [terminalFrame.current, terminalBox.current, touchBar.current]
     const shell = frame?.closest<HTMLElement>('[data-slot="sidebar-inset"]')
-    return frame && box && shell ? installKeyboardInset(shell, frame, box) : undefined
+    return frame && box && bar && shell ? installKeyboardInset(shell, frame, box, bar) : undefined
   }, [])
 
   const { groups, loaded } = snapshot
@@ -686,7 +691,8 @@ export default function App() {
    * And closing hands the keyboard back to the pane. The caret is in a box that
    * is about to stop existing, and leaving it on `<body>` is the state where
    * nothing the user types goes anywhere -- the defect `focusTerminal` in the
-   * e2e harness exists to work around.
+   * e2e harness exists to work around. Except on a touch screen, where it would
+   * raise the keyboard just put away.
    */
   const showReply = useCallback(
     (open: boolean) => {
@@ -694,9 +700,9 @@ export default function App() {
       setReplyOpen(open)
       setReplyFocus(open && focusesOnOpen('toggle'))
       writeReplyOpen(replyStore, open)
-      if (!open) term.current?.focus()
+      if (!open) focusTerminal()
     },
-    [replyStore],
+    [replyStore, focusTerminal],
   )
 
   /**
@@ -759,6 +765,23 @@ export default function App() {
     dispatchReply(frames, term.current)
   }, [])
 
+  const waiting = waitingAgents(groups, activePane)
+  const answers = answersFor(located?.pane ?? null)
+  const [answering, setAnswering] = useState(false)
+  const sendAnswer = async (answer: Answer) => {
+    const pane = located?.pane
+    if (!pane?.question) return
+    setAnswering(true)
+    await send({
+      verb: 'answer',
+      pane: pane.paneId,
+      question: pane.question.text,
+      choice: answer.text,
+      number: answer.number,
+    })
+    setAnswering(false)
+  }
+
   return (
     // One theme for the app and the terminal at once -- both are CSS custom
     // properties -- so the provider wraps everything, and the class it writes on
@@ -798,8 +821,8 @@ export default function App() {
         */}
         <SidebarInset className="h-svh overflow-hidden">
           <header className="flex h-11 shrink-0 items-center gap-2 border-b px-2">
-            <SidebarTrigger />
-            <Separator orientation="vertical" className="mr-1 !h-4" />
+            <SidebarTrigger className="touch-target pointer-coarse:size-9" />
+            <Separator orientation="vertical" className="mr-1 !h-4 self-center!" />
             <Breadcrumb
               session={sessionName}
               located={located}
@@ -807,12 +830,29 @@ export default function App() {
               loaded={loaded}
             />
             <div className="ml-auto flex items-center gap-2">
+              {/*
+                The question this app exists to answer, where a phone can see it:
+                the sidebar that also says so is a closed drawer there, and the
+                tab's title is not on screen.
+              */}
+              {waiting.next && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectPane(waiting.next!.paneId, waiting.next!.groupKey)}
+                  aria-label={`${waiting.count} ${waiting.count === 1 ? 'agent needs' : 'agents need'} an answer: go to the next`}
+                  title="Go to the next agent waiting for an answer"
+                  className="touch-target flex h-6 items-center justify-center gap-1 rounded-md bg-amber-500 px-2 text-xs font-semibold text-black tabular-nums hover:bg-amber-400 pointer-coarse:h-9 pointer-coarse:min-w-9"
+                >
+                  <BellRing className="size-3.5" aria-hidden />
+                  {waiting.count}
+                </button>
+              )}
               {headerControls.showJump && (
                 <button
                   type="button"
                   onClick={() => setPaletteOpen(true)}
                   aria-label="Jump to…"
-                  className="hover:bg-accent hover:text-accent-foreground flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium"
+                  className="hover:bg-accent hover:text-accent-foreground touch-target flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium pointer-coarse:min-h-9 pointer-coarse:min-w-9"
                   title={`Jump to a pane or run a command (${PALETTE_CHORD_LABEL})`}
                 >
                   <Search className="size-3" aria-hidden />
@@ -848,7 +888,7 @@ export default function App() {
                   onClick={() => toggleCopy()}
                   disabled={copyState === 'disabled'}
                   aria-label={copy.label}
-                  className="hover:bg-accent hover:text-accent-foreground flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium disabled:opacity-50"
+                  className="hover:bg-accent hover:text-accent-foreground touch-target flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium pointer-coarse:min-h-9 pointer-coarse:min-w-9 disabled:opacity-50"
                   title={copy.title}
                 >
                   <CopySlash className="size-3" aria-hidden />
@@ -877,7 +917,7 @@ export default function App() {
                   aria-pressed={replyOpen}
                   disabled={!target}
                   aria-label="Reply box"
-                  className="hover:bg-accent hover:text-accent-foreground flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium disabled:opacity-50 aria-pressed:bg-accent"
+                  className="hover:bg-accent hover:text-accent-foreground touch-target flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium pointer-coarse:min-h-9 pointer-coarse:min-w-9 disabled:opacity-50 aria-pressed:bg-accent"
                   title={replyToggleLabel(replyOpen)}
                 >
                   <MessageSquare className="size-3" aria-hidden />
@@ -924,6 +964,13 @@ export default function App() {
                   />
                 )}
               </div>
+              <TouchBar
+                ref={touchBar}
+                answers={answers}
+                busy={answering}
+                onAnswer={(answer) => void sendAnswer(answer)}
+                onKey={(bytes) => term.current?.send(bytes)}
+              />
             </div>
             {/*
               There when the user has asked for it, and never because of what

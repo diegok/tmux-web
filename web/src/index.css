@@ -167,6 +167,24 @@
  * native `title=`, which is where it was reachable before any of this.
  */
 @layer components {
+  /* A finger gets 44px whatever the control looks like. The box it is drawn in
+     does not grow, so nothing around it moves; keep neighbours 44px apart. */
+  @media (pointer: coarse) {
+    .touch-target {
+      position: relative;
+    }
+
+    .touch-target::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: max(100%, 44px);
+      height: max(100%, 44px);
+      transform: translate(-50%, -50%);
+    }
+  }
+
   .row-line {
     /* Both jobs at once: the clip the ellipsis needs, and the yardstick
        `100cqw` is measured against. */

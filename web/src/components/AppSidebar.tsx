@@ -108,7 +108,7 @@
  * as `activePane` -- see App.tsx.
  */
 
-import { Columns2, Plus, RefreshCw, SquareTerminal, TriangleAlert } from 'lucide-react'
+import { Columns2, EllipsisVertical, Plus, RefreshCw, SquareTerminal, TriangleAlert } from 'lucide-react'
 import { Fragment, useRef } from 'react'
 import type { ReactNode } from 'react'
 
@@ -287,7 +287,10 @@ export function AppSidebar({
                 onIntent={onIntent}
               >
                 <SidebarGroupLabel
-                  className={session.key === activeSession ? 'text-sidebar-foreground' : undefined}
+                  className={cn(
+                    'pointer-coarse:h-11',
+                    session.key === activeSession && 'text-sidebar-foreground',
+                  )}
                 >
                   {/*
                     The roll-up: the most urgent state anywhere under this
@@ -335,6 +338,9 @@ export function AppSidebar({
                         })
                       }
                     />
+                  )}
+                  {!session.appOnly && session.key === activeSession && (
+                    <MoreButton label={`Manage session "${session.name}"`} className="-mr-2" />
                   )}
                 </SidebarGroupLabel>
               </RowMenu>
@@ -441,7 +447,7 @@ function WindowItem({
   return (
     <SidebarMenuItem>
       <RowMenu target={rowTarget} activeSession={activeSession} onIntent={onIntent}>
-        <div>
+        <div className="flex items-center">
           <SidebarMenuButton
             // A split window is "active" when the tab is in one of its panes, but
             // the pane row below carries the highlight; marking both would read as
@@ -459,7 +465,7 @@ function WindowItem({
               // Growing only when there is a second line keeps the tree as
               // short as it was and leaves the rail untouched, because the
               // `size-8!` that clips it there is still the one in force.
-              'row-hover h-auto min-h-8',
+              'row-hover h-auto min-h-8 pointer-coarse:min-h-11',
               holdsActive && split ? 'text-sidebar-accent-foreground' : undefined,
             )}
           >
@@ -493,6 +499,7 @@ function WindowItem({
               <span className="truncate">{label}</span>
             )}
           </SidebarMenuButton>
+          {holdsActive && reachable && <MoreButton label={`Manage ${label}`} />}
         </div>
       </RowMenu>
 
@@ -505,57 +512,62 @@ function WindowItem({
                 activeSession={activeSession}
                 onIntent={onIntent}
               >
-                <SidebarMenuSubButton
-                  asChild
-                  isActive={pane.paneId === activePane}
-                  // `title` rather than a tooltip: sub-items are hidden in the
-                  // icon-collapsed rail, so there is nothing for a tooltip to
-                  // hang off, and the pane id is the thing a user debugging a
-                  // selection actually wants to read.
-                  title={unreachable ?? `${pane.paneId} · pane ${pane.paneIndex}`}
-                  // `h-auto` for the same reason as the window row above,
-                  // against this button's own fixed `h-7`. `w-full` because a
-                  // `<button>` is shrink-to-fit and shadcn does not set it
-                  // here: without it the second line is only as wide as the
-                  // words above it, which is the cramping this rework is
-                  // about. It also puts the command capsule on the right-hand
-                  // edge, where the window rows have always had it.
-                  className="row-hover h-auto min-h-7 w-full"
-                >
-                  <button
-                    type="button"
-                    disabled={!reachable}
-                    onClick={() => onSelectPane(pane.paneId, sessionKey)}
+                <div className="flex items-center">
+                  <SidebarMenuSubButton
+                    asChild
+                    isActive={pane.paneId === activePane}
+                    // `title` rather than a tooltip: sub-items are hidden in the
+                    // icon-collapsed rail, so there is nothing for a tooltip to
+                    // hang off, and the pane id is the thing a user debugging a
+                    // selection actually wants to read.
+                    title={unreachable ?? `${pane.paneId} · pane ${pane.paneIndex}`}
+                    // `h-auto` for the same reason as the window row above,
+                    // against this button's own fixed `h-7`. `w-full` because a
+                    // `<button>` is shrink-to-fit and shadcn does not set it
+                    // here: without it the second line is only as wide as the
+                    // words above it, which is the cramping this rework is
+                    // about. It also puts the command capsule on the right-hand
+                    // edge, where the window rows have always had it.
+                    className="row-hover h-auto min-h-7 w-full pointer-coarse:min-h-11"
                   >
-                    <RowIcon
-                      state={paneState(pane, serverStart, seen)}
-                      // `paneMark` answers null rather than an <AgentIcon>
-                      // that renders nothing: an element returning null is
-                      // still an element, and RowIcon would reserve 16px of
-                      // gutter for it on every shell row.
-                      icon={paneMark(pane.command)}
-                    />
-                    <PaneLines
-                      pane={pane}
-                      name={`pane ${pane.paneIndex}`}
-                      commandWidth="max-w-24"
-                      pairWidth="max-w-20"
-                      afterName={
-                        pane.active && (
-                          <span
-                            className="bg-sidebar-foreground/40 size-1.5 shrink-0 rounded-full"
-                            title="tmux's current pane in this window"
-                            // role="img" is what gives an empty span a name a
-                            // screen reader will read; aria-label alone on a
-                            // generic element is ignored.
-                            role="img"
-                            aria-label="current in tmux"
-                          />
-                        )
-                      }
-                    />
-                  </button>
-                </SidebarMenuSubButton>
+                    <button
+                      type="button"
+                      disabled={!reachable}
+                      onClick={() => onSelectPane(pane.paneId, sessionKey)}
+                    >
+                      <RowIcon
+                        state={paneState(pane, serverStart, seen)}
+                        // `paneMark` answers null rather than an <AgentIcon>
+                        // that renders nothing: an element returning null is
+                        // still an element, and RowIcon would reserve 16px of
+                        // gutter for it on every shell row.
+                        icon={paneMark(pane.command)}
+                      />
+                      <PaneLines
+                        pane={pane}
+                        name={`pane ${pane.paneIndex}`}
+                        commandWidth="max-w-24"
+                        pairWidth="max-w-20"
+                        afterName={
+                          pane.active && (
+                            <span
+                              className="bg-sidebar-foreground/40 size-1.5 shrink-0 rounded-full"
+                              title="tmux's current pane in this window"
+                              // role="img" is what gives an empty span a name a
+                              // screen reader will read; aria-label alone on a
+                              // generic element is ignored.
+                              role="img"
+                              aria-label="current in tmux"
+                            />
+                          )
+                        }
+                      />
+                    </button>
+                  </SidebarMenuSubButton>
+                  {pane.paneId === activePane && reachable && (
+                    <MoreButton label={`Manage pane ${pane.paneIndex}`} />
+                  )}
+                </div>
               </RowMenu>
             </SidebarMenuSubItem>
           ))}
@@ -635,6 +647,38 @@ function menuHeading(target: RowTarget): string {
   }
 }
 
+/**
+ * The row's menu for a finger that does not know about holding the row down.
+ *
+ * On the rows of the pane on screen only: on every row it would be a column of
+ * dots down a list whose job is to be scanned.
+ */
+function MoreButton({ label, className }: { label: string; className?: string }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-haspopup="menu"
+      onClick={(event) => {
+        // Radix opens this menu on a context menu event and offers no other way
+        // in, so this is one, at the button.
+        // The right edge, because the menu opens to whichever side has more room
+        // and is no wider than it.
+        const { right, bottom } = event.currentTarget.getBoundingClientRect()
+        event.currentTarget.dispatchEvent(
+          new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: right, clientY: bottom }),
+        )
+      }}
+      className={cn(
+        'touch-target active:bg-sidebar-accent hidden size-9 shrink-0 items-center justify-center rounded-md group-data-[collapsible=icon]:hidden pointer-coarse:flex',
+        className,
+      )}
+    >
+      <EllipsisVertical className="size-4" aria-hidden />
+    </button>
+  )
+}
+
 /** A small `+`, named for a screen reader and for the hover it gets on desktop. */
 function NewButton({
   label,
@@ -652,7 +696,7 @@ function NewButton({
       title={label}
       aria-label={label}
       className={cn(
-        'hover:bg-sidebar-accent hover:text-sidebar-accent-foreground flex size-5 shrink-0 items-center justify-center rounded-md',
+        'touch-target hover:bg-sidebar-accent hover:text-sidebar-accent-foreground flex size-5 shrink-0 items-center justify-center rounded-md pointer-coarse:size-9',
         className,
       )}
     >
@@ -1213,9 +1257,9 @@ function PaneLines({
               // row.
               <Badge
                 variant="secondary"
-                className={cn('min-w-0 shrink truncate font-mono', commandWidth)}
+                className={cn('min-w-0 shrink justify-start font-mono', commandWidth)}
               >
-                {text}
+                <span className="truncate">{text}</span>
               </Badge>
             )}
             {branch !== '' && (
@@ -1231,10 +1275,12 @@ function PaneLines({
               <Badge
                 data-row-branch
                 variant="outline"
-                className="min-w-0 max-w-16 shrink truncate font-mono"
+                className="min-w-8 max-w-16 shrink-[999] justify-start font-mono"
                 title={branch}
               >
-                {branch}
+                {/* Inside, because the badge is a flex box and cuts its text at
+                    both ends without an ellipsis. */}
+                <span className="truncate">{branch}</span>
               </Badge>
             )}
           </span>

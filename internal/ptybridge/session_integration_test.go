@@ -110,10 +110,26 @@ func TestCloseEndsTheOutputStream(t *testing.T) {
 	}
 }
 
-// A browser tab that stops reading must cost the tab, not the tmux server.
-// Blocking the pump would stall a client sharing the server with the user's own
-// session, and dropping bytes would corrupt the terminal, so the session dies.
-func TestSlowClientClosesTheSessionInsteadOfBlocking(t *testing.T) {
+// flood replaces the pane's shell with one that prints lines numbered to n, far
+// faster than any tab takes them, then FLOOD-OVER, and stays.
+//
+// Not typed into the pane's shell. These tests did that once, and a shell that
+// had not got round to running the line -- a zsh waiting out a lock left on its
+// history file, ten seconds a time -- looked exactly like a bridge that did not
+// react to a flood.
+func flood(t *testing.T, srv *testutil.Server, n int) {
+	t.Helper()
+	srv.Run(t, "respawn-pane", "-k", "-t", "=work:",
+		fmt.Sprintf("seq 1 %d; echo FLOOD-OVER; exec sleep 60", n))
+}
+
+// A tab that takes nothing at all must cost the tab, and nothing else. tmux
+// keeps what a client that never drains has not read, so the wait has to end;
+// and dropping bytes here would corrupt the terminal, so it is the session that
+// ends.
+func TestATabThatReadsNothingIsClosed(t *testing.T) {
+	const stall = time.Second
+	ptybridge.SetStallTimeout(t, stall)
 	srv := testutil.NewServer(t)
 	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
 
@@ -121,13 +137,15 @@ func TestSlowClientClosesTheSessionInsteadOfBlocking(t *testing.T) {
 	s := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
 	name := s.SessionName()
 
-	// A session target needs the trailing ":" to be read as one: tmux
-	// resolves a bare -t as a pane target, and "=work" is not a pane.
-	srv.Run(t, "send-keys", "-t", "=work:", "seq 1 2000000", "Enter")
+	started := time.Now()
+	flood(t, srv, 2_000_000)
 
 	waitFor(t, 20*time.Second, func() bool {
 		return !strings.Contains(sessions(t, srv), name)
 	}, "flooded session was never closed: the pump blocked or dropped bytes")
+	if took := time.Since(started); took < stall {
+		t.Errorf("closed after %v: a full queue is a slow tab, and only %v without progress is a dead one", took, stall)
+	}
 
 	// The overflow path goes through Close, so the stream ends too.
 	deadline := time.After(5 * time.Second)
@@ -146,6 +164,127 @@ func TestSlowClientClosesTheSessionInsteadOfBlocking(t *testing.T) {
 		case <-deadline:
 			t.Fatal("Output() never closed after the overflow")
 		}
+	}
+}
+
+// A slow link is the ordinary case, and what it needs is the current screen,
+// not all the ones it missed. Holding the pump back is what lets tmux skip
+// them: at this rate the whole flood would take over half a minute to deliver.
+func TestASlowTabSkipsToTheFinalScreen(t *testing.T) {
+	const bytesPerSecond = 500_000
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
+	s := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+
+	flood(t, srv, 2_000_000)
+
+	var got strings.Builder
+	deadline := time.After(20 * time.Second)
+	for !strings.Contains(got.String(), "FLOOD-OVER") {
+		select {
+		case b, ok := <-s.Output():
+			if !ok {
+				t.Fatalf("a tab that was still reading was closed after %d bytes (overflowed = %v)", got.Len(), s.Overflowed())
+			}
+			got.Write(b)
+			time.Sleep(time.Duration(len(b)) * time.Second / bytesPerSecond)
+		case <-deadline:
+			t.Fatalf("still behind after %d bytes: the tab is being sent the backlog", got.Len())
+		}
+	}
+	// The end of the flood, and not only the line after it.
+	if !strings.Contains(got.String(), "2000000") {
+		t.Error("the final screen arrived without the end of the flood on it")
+	}
+}
+
+// The tab that is not reading shares a tmux server with the terminal the owner
+// is sitting at.
+func TestABlockedTabDoesNotHoldUpAnotherClient(t *testing.T) {
+	ptybridge.SetStallTimeout(t, time.Minute) // blocked for the whole test
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
+	blocked := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+	healthy := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+
+	flood(t, srv, 1_000_000)
+
+	var tail string
+	deadline := time.After(20 * time.Second)
+	for !strings.Contains(tail, "FLOOD-OVER") {
+		select {
+		case b, ok := <-healthy.Output():
+			if !ok {
+				t.Fatal("the healthy client was closed")
+			}
+			tail = tail[max(0, len(tail)-64):] + string(b)
+		case <-deadline:
+			t.Fatal("the healthy client stopped receiving beside a blocked one")
+		}
+	}
+	if n := len(blocked.Output()); blocked.Overflowed() || n != cap(blocked.Output()) {
+		t.Fatalf("the other tab was not blocked (overflowed = %v, %d queued): nothing was tested", blocked.Overflowed(), n)
+	}
+}
+
+// Closing a tab must not wait for the stall timeout of the pump behind it.
+func TestCloseInterruptsAWaitingPump(t *testing.T) {
+	ptybridge.SetStallTimeout(t, time.Minute)
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
+	s := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+	flood(t, srv, 2_000_000)
+	waitFor(t, 10*time.Second, func() bool {
+		return len(s.Output()) == cap(s.Output())
+	}, "the queue never filled")
+
+	// Nobody drains until the pump has had time to leave, because draining would
+	// free it anyway. One that was still waiting then adds the read it held.
+	s.Close()
+	time.Sleep(time.Second)
+	drained := 0
+	for range s.Output() {
+		drained++
+	}
+	if want := cap(s.Output()); drained != want {
+		t.Errorf("drained %d reads, want %d: the pump was still waiting after Close", drained, want)
+	}
+	if s.Overflowed() {
+		t.Error("Overflowed() = true after a plain Close")
+	}
+}
+
+// A daemon started by a service manager may have no locale at all, and tmux
+// then writes an underscore for every character that is not ASCII.
+func TestOutputIsUTF8WhateverTheDaemonsLocale(t *testing.T) {
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
+	// TMUX as well: tmux takes its mere presence to mean UTF-8, so running the
+	// tests from inside tmux would hide this.
+	for _, name := range []string{"LC_CTYPE", "LANG", "TMUX"} {
+		t.Setenv(name, "") // for the restore
+		os.Unsetenv(name)
+	}
+	t.Setenv("LC_ALL", "C")
+
+	s := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+	srv.Run(t, "respawn-pane", "-k", "-t", "=work:", `printf 'ma\303\261ana-ok\n'; exec sleep 60`)
+
+	var got strings.Builder
+	deadline := time.After(10 * time.Second)
+	for !strings.Contains(got.String(), "ana-ok") {
+		select {
+		case b, ok := <-s.Output():
+			if !ok {
+				t.Fatal("the session ended")
+			}
+			got.Write(b)
+		case <-deadline:
+			t.Fatalf("never saw the line; got %q", got.String())
+		}
+	}
+	if !strings.Contains(got.String(), "mañana-ok") {
+		t.Errorf("the character did not survive: %q", got.String())
 	}
 }
 

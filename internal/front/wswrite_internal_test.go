@@ -10,9 +10,9 @@ import (
 
 // A tab that falls behind is the one case the two sides used to disagree about.
 //
-// The bridge closes a session whose reader cannot keep up -- blocking would
-// stall a tmux client the owner shares the server with, and dropping bytes
-// would corrupt the terminal permanently -- and its own comment says the tab
+// The bridge closes a session whose reader has stopped -- waiting for good would
+// have the owner's tmux server hoard its output, and dropping bytes would
+// corrupt the terminal permanently -- and its own comment says the tab
 // "reconnects and loses nothing". But the write loop reported that closed
 // channel as StatusNormalClosure "session ended", and the browser's
 // `shouldReconnect` is `code !== 1000`: the one close it never retries. The
@@ -23,10 +23,10 @@ import (
 // 1013 is RFC 6455's "try again later", which is exactly what this is.
 //
 // A unit test of the mapping rather than a flood through a real tmux server:
-// the bridge's channel holds 8MB and tmux paints at ~135KB/s, so a real
-// overflow needs a tab that stops draining for a minute. What the two tests
+// a real overflow needs the socket's own buffers full and then ten seconds of a
+// tab that takes nothing. What the two tests
 // either side of this one pin is that the bridge sets the flag (ptybridge's
-// TestSlowClientClosesTheSessionInsteadOfBlocking) and that the browser
+// TestATabThatReadsNothingIsClosed) and that the browser
 // reconnects on this code (transport.test.ts).
 func TestAnOverflowedSessionIsReportedAsTryAgainLater(t *testing.T) {
 	out := make(chan []byte)

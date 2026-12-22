@@ -876,11 +876,10 @@ func (h *TerminalHandler) endMode(ctx context.Context, pane string) error {
 
 // wsWriteLoop carries PTY output to the browser, one message per PTY read.
 //
-// Nothing is buffered here on purpose. The bridge's output channel is already
-// bounded and closes the session rather than blocking when it fills, which is
-// what stops a wedged browser tab from stalling a tmux client that shares the
-// server with the user's own local session. Adding a queue in front of this
-// write would defeat that: the backpressure has to reach the bridge.
+// Nothing is buffered here on purpose. The bridge's output channel is short and
+// makes its pump wait when it fills, which is how tmux learns to skip screens
+// this tab is too slow for. Adding a queue in front of this write would defeat
+// that: the backpressure has to reach the bridge.
 //
 // There is no per-write deadline either. A write that cannot make progress is a
 // peer that is not draining, and the ping loop is what notices that -- its own
@@ -913,9 +912,8 @@ func wsWriteLoop(
 				// Two endings arrive through the same closed channel, and they
 				// want opposite things from the browser.
 				//
-				// The bridge closes a session whose reader cannot keep up: a
-				// tab that stopped draining for long enough to fill 8MB of
-				// slack. Its tmux session is alive and the right answer is one
+				// The bridge closes a session whose reader has taken nothing for
+				// ten seconds. Its tmux session is alive and the right answer is one
 				// reconnect and a repaint, so it gets RFC 6455's "try again
 				// later" -- anything but 1000, which is the one code the
 				// browser treats as "do not retry" (`shouldReconnect` in

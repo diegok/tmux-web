@@ -15,10 +15,23 @@ import (
 )
 
 // outputBuffer bounds how much PTY output may queue for a slow client, in
-// reads rather than bytes. 256 reads of at most 32KB is roughly 8MB of slack --
-// far more than a redraw burst, and small enough that a tab which stopped
-// reading is noticed rather than buffered indefinitely.
-const outputBuffer = 256
+// reads. Small on purpose: everything queued here is a screen the tab will be
+// shown late. Once it is full the pump stops reading, tmux finds its client
+// slow, and tmux drops the output that has gone stale and redraws instead.
+const outputBuffer = 16
+
+// stallTimeout is how long the pump waits for a reader that takes nothing
+// before it gives the tab up.
+//
+// It has to end, because tmux only discards while the client drains a little:
+// for one that has stopped, it keeps everything, in the server the owner's own
+// sessions live in. Measured at 23MB/s under a flood, and 147KB/s watching an
+// agent, so ten seconds is about 230MB at the very worst and 1.5MB in practice.
+// And not much shorter, because a link that stalls for a few seconds and comes
+// back is ordinary, and closing it costs a reattach and a repaint.
+//
+// A var rather than a const only so a test can shorten it.
+var stallTimeout = 10 * time.Second
 
 // killTimeout bounds the teardown tmux call. Close runs on the pump goroutine
 // on the overflow path, and the output channel is not closed until Close
@@ -84,6 +97,8 @@ type Session struct {
 	// apart.
 	overflow atomic.Bool
 
+	stall     time.Duration // stallTimeout, as it was at Open
+	closing   chan struct{} // closed by Close, to free a waiting pump
 	closeOnce sync.Once
 }
 
@@ -111,7 +126,11 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 	}
 
 	name := tmux.NewSessionName()
-	args := append(append([]string{}, cfg.TmuxArgs...), tmux.AttachArgs(cfg.Base, name)...)
+	args := append([]string{}, cfg.TmuxArgs...)
+	// The browser is always UTF-8. tmux decides from the locale, and a daemon
+	// started without one would get "_" for every character that is not ASCII.
+	args = append(args, "-u")
+	args = append(args, tmux.AttachArgs(cfg.Base, name)...)
 
 	cmd := exec.Command("tmux", args...)
 	// TERM must match what wterm emulates, whatever the daemon inherited --
@@ -151,6 +170,9 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 		pty:  f,
 		out:  make(chan []byte, outputBuffer),
 		tm:   tmux.NewClient(cfg.TmuxArgs),
+
+		stall:   stallTimeout,
+		closing: make(chan struct{}),
 	}
 	go s.pump()
 	return s, nil
@@ -188,13 +210,16 @@ func (s *Session) Output() <-chan []byte { return s.out }
 // pump reads the PTY into the output channel. It is the only writer to out and
 // closes it on the way out, so a reader always observes the end of the session.
 //
-// If the channel is full the session is closed rather than blocking. Blocking
-// here would stall a tmux client that shares the server with the user's local
-// session, so a wedged browser tab could freeze the real terminal they are
-// working in. Dropping bytes is equally unacceptable: a truncated escape
-// sequence corrupts the terminal permanently, and unlike a dropped frame it
-// never heals. Closing is safe because tmux redraws the whole screen on
-// reattach, so the tab reconnects and loses nothing.
+// If the channel is full it waits, and that is the backpressure: tmux sees a
+// client that is not draining, discards what has gone stale and redraws. It
+// does not hold up any other client -- one that read nothing at all left the
+// one beside it at full speed.
+//
+// A reader that takes nothing for stallTimeout ends the session. Dropping bytes
+// here instead is not an option: a truncated escape sequence corrupts the
+// terminal permanently, and unlike a dropped frame it never heals. Closing is
+// safe because tmux redraws the whole screen on reattach, so the tab reconnects
+// and loses nothing.
 func (s *Session) pump() {
 	defer close(s.out)
 	buf := make([]byte, 32*1024)
@@ -203,11 +228,7 @@ func (s *Session) pump() {
 		if n > 0 {
 			b := make([]byte, n)
 			copy(b, buf[:n])
-			select {
-			case s.out <- b:
-			default:
-				s.overflow.Store(true)
-				s.Close()
+			if !s.deliver(b) {
 				return
 			}
 		}
@@ -216,6 +237,28 @@ func (s *Session) pump() {
 			// unblocks this read with EIO or "file already closed".
 			return
 		}
+	}
+}
+
+// deliver queues one read, waiting for room, and reports whether the pump should
+// carry on.
+func (s *Session) deliver(b []byte) bool {
+	select {
+	case s.out <- b:
+		return true
+	default:
+	}
+	stalled := time.NewTimer(s.stall)
+	defer stalled.Stop()
+	select {
+	case s.out <- b:
+		return true
+	case <-s.closing:
+		return false
+	case <-stalled.C:
+		s.overflow.Store(true)
+		s.Close()
+		return false
 	}
 }
 
@@ -329,7 +372,8 @@ func (s *Session) awaitSession(ctx context.Context, call func(context.Context) e
 // pump calls it on overflow.
 //
 // The order is local-then-remote. Closing the PTY cannot fail or block, and it
-// is what unblocks a pump parked in Read, so the reader learns the session
+// is what unblocks a pump parked in Read (closing frees one waiting for its
+// reader), so the reader learns the session
 // ended without waiting on tmux. Reaping the client keeps a long-lived daemon
 // from collecting one zombie and one open PTY per closed tab.
 //
@@ -348,6 +392,7 @@ func (s *Session) awaitSession(ctx context.Context, call func(context.Context) e
 // a `set` that failed would leave a session nothing else ever reaps.
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
+		close(s.closing)
 		_ = s.pty.Close()
 		if s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()

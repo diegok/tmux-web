@@ -109,7 +109,7 @@
  */
 
 import { Columns2, Plus, RefreshCw, SquareTerminal, TriangleAlert } from 'lucide-react'
-import { Fragment } from 'react'
+import { Fragment, useRef } from 'react'
 import type { ReactNode } from 'react'
 
 import { AGENT_MARKS, AgentIcon } from '@/components/AgentIcon'
@@ -140,6 +140,7 @@ import {
   SidebarMenuSubButton,
   SidebarMenuSubItem,
   SidebarRail,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { TerminalPhase } from '@/components/Terminal'
@@ -178,8 +179,12 @@ export interface AppSidebarProps {
    * A pane row was clicked. The group key comes with it because a pane in
    * another session group cannot be selected from this tab's socket -- the
    * window is not in its group -- so the caller has to re-attach first.
+   *
+   * `focus: false` from the phone's drawer, which is a modal: see `navigate`.
    */
-  onSelectPane: (paneId: string, groupKey: string) => void
+  onSelectPane: (paneId: string, groupKey: string, opts?: { focus?: boolean }) => void
+  /** Put the caret in the terminal, as the drawer closes over a chosen pane. */
+  onFocusTerminal: () => void
   /** Poll now: the Retry button on the failed and empty states. */
   onRefresh: () => void
   /**
@@ -206,11 +211,30 @@ export function AppSidebar({
   activePane,
   activeSession,
   onSelectPane,
+  onFocusTerminal,
   onRefresh,
   onIntent,
   connection = null,
 }: AppSidebarProps) {
   const { groups, loaded, serverStart } = snapshot
+  const { isMobile, setOpenMobile } = useSidebar()
+  /** The drawer is closing because a pane was chosen. Cleared as it is read. */
+  const navigated = useRef(false)
+
+  /**
+   * A row was chosen. On a phone the tree is a drawer lying over the terminal,
+   * so arriving means closing it. The caret waits for that: the drawer is a
+   * focus trap, and a focus taken while it is up is dragged straight back.
+   */
+  function navigate(paneId: string, groupKey: string) {
+    if (!isMobile) {
+      onSelectPane(paneId, groupKey)
+      return
+    }
+    navigated.current = true
+    onSelectPane(paneId, groupKey, { focus: false })
+    setOpenMobile(false)
+  }
 
   return (
     // The tooltips on the collapsed rail are this component's, so the provider
@@ -219,7 +243,15 @@ export function AppSidebar({
     // supply it in this version. Task 22: tooltips outside this subtree need
     // their own provider, or move this one up to App.
     <TooltipProvider>
-      <Sidebar collapsible="icon">
+      <Sidebar
+        collapsible="icon"
+        onCloseAutoFocus={(event) => {
+          if (!navigated.current) return
+          navigated.current = false
+          event.preventDefault()
+          onFocusTerminal()
+        }}
+      >
         <SidebarHeader>
           <div className="flex items-center gap-2 px-2 py-1">
             <SquareTerminal className="size-4 shrink-0" aria-hidden />
@@ -320,7 +352,7 @@ export function AppSidebar({
                       session={session}
                       activePane={activePane}
                       activeSession={activeSession}
-                      onSelectPane={onSelectPane}
+                      onSelectPane={navigate}
                       onIntent={onIntent}
                       serverStart={serverStart}
                       seen={seen}

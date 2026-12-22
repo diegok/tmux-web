@@ -141,6 +141,7 @@ function render(
         activePane={activePane}
         activeSession={over.activeSession ?? 'work'}
         onSelectPane={() => {}}
+        onFocusTerminal={() => {}}
         onRefresh={() => {}}
         onIntent={() => {}}
       />

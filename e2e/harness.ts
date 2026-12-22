@@ -420,23 +420,13 @@ export function stateDot(row: Locator): Locator {
 }
 
 /**
- * Put the caret back in the terminal.
+ * Put the caret in the terminal, by clicking it.
  *
- * This is a workaround for a real defect, not test ceremony, and the calls to
- * it should be deleted when the defect is fixed. `<Terminal>` grabs focus once,
- * when the socket first goes live, and never again; `App.handleSelectPane`
- * calls `term.select()` but not the `focus()` that the same handle exposes. So
- * after navigating to a pane -- by either of the two ways the product offers --
- * the caret is not in the terminal and nothing the user types is sent:
- *
- *   after load                  document.activeElement = the terminal textarea
- *   after a sidebar pane click  document.activeElement = the sidebar button
- *   after a palette pane pick   document.activeElement = <body>
- *
- * In the last two the keystrokes reach tmux not at all -- verified against
- * `capture-pane`, not merely against the DOM. On a phone that also means no
- * on-screen keyboard until the user taps the terminal, and the palette is the
- * primary navigation there.
+ * Not needed after navigating: a sidebar click, a palette pick and a tap in the
+ * phone's drawer all leave the caret there by themselves, and
+ * `navigation.spec.ts` is what holds them to it by never calling this. It is
+ * for a test that has put the caret somewhere else, or that wants a known
+ * starting point without depending on how it got here.
  */
 export async function focusTerminal(page: Page): Promise<void> {
   await page.getByRole('textbox', { name: 'Terminal' }).click()

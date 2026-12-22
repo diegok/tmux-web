@@ -157,18 +157,19 @@ export interface SelectPaneOptions {
  * Whether a selection should end by focusing the terminal.
  *
  * True unless a caller says otherwise, and the default is the load-bearing
- * half: the sidebar row and the palette both want it, for the reasons written
- * beside the call. The one caller that passes `false` is the capture panel,
- * which is a Radix modal -- focus moving to the terminal from inside one is
- * dragged back by the focus scope, and on the way through the terminal's input
- * takes focus *inside a tap gesture*, which is a soft keyboard rising in the
- * full-screen dialog that exists to be read without one.
+ * half: the desktop sidebar row wants it, for the reasons written beside the
+ * call. The callers that pass `false` are the Radix modals -- focus moving to
+ * the terminal from inside one is dragged back by the focus scope. The palette
+ * and the phone's drawer therefore focus the terminal themselves as they close
+ * (`onFocusTerminal`). The capture panel stays open and never does: the
+ * terminal's input taking focus *inside a tap gesture* is a soft keyboard
+ * rising in the full-screen dialog that exists to be read without one.
  *
  * A predicate rather than an inline `opts?.focus !== false` because that
  * expression is the whole of the decision and this suite is `react-dom/server`
  * in node: there is no other way to pin both directions of it, and pinning only
- * one leaves `=== true` -- the sidebar and the palette silently no longer
- * focusing anything -- alive.
+ * one leaves `=== true` -- the sidebar silently no longer focusing anything --
+ * alive.
  */
 export function focusAfterSelect(opts?: SelectPaneOptions): boolean {
   return opts?.focus !== false
@@ -237,6 +238,8 @@ export default function App() {
    * the replacement socket comes up, and it is what the effect below replays.
    */
   const [pendingPane, setPendingPane] = useState<string | null>(null)
+  /** That click's own answer to `focusAfterSelect`, for the replay to honour. */
+  const pendingFocus = useRef(true)
 
   /** The command palette, opened by the header button or by Ctrl+Alt+K. */
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -273,6 +276,8 @@ export default function App() {
    */
   const replyInput = useRef<HTMLTextAreaElement>(null)
   const focusReply = useCallback(() => replyInput.current?.focus(), [])
+  /** For the modals that navigate, as they close. See `focusAfterSelect`. */
+  const focusTerminal = useCallback(() => term.current?.focus(), [])
 
   const { groups, loaded } = snapshot
 
@@ -326,7 +331,7 @@ export default function App() {
     switch (pendingStep(pendingPane, status)) {
       case 'replay':
         term.current?.select(pendingPane)
-        term.current?.focus()
+        if (pendingFocus.current) term.current?.focus()
         break
       case 'landed':
         // The one setState in an effect that oxlint would rather not see, and
@@ -343,6 +348,7 @@ export default function App() {
   const handleSelectPane = useCallback(
     (paneId: string, groupKey: string, opts?: SelectPaneOptions) => {
       if (groupKey !== session) {
+        pendingFocus.current = focusAfterSelect(opts)
         setPendingPane(paneId)
         setPicked(groupKey)
         return
@@ -356,13 +362,11 @@ export default function App() {
         return
       }
       // Navigating means "I want to work in that pane", so the keyboard has to
-      // follow. Both affordances that got here before the capture panel take
-      // focus themselves -- a sidebar button keeps it, and the palette closing
-      // leaves it on <body> -- so without this you land on a pane and cannot
-      // type into it until you click the terminal. On a phone that also means
-      // no on-screen keyboard, and the palette is the primary way to navigate
-      // there. The capture panel is the one caller that opts out; see
-      // `focusAfterSelect`.
+      // follow: a clicked sidebar button keeps focus for itself, so without
+      // this you land on a pane and cannot type into it until you click the
+      // terminal. The modal callers opt out, because focus taken under their
+      // trap does not stick; the palette and the phone's drawer hand it over as
+      // they close instead. See `focusAfterSelect`.
       if (focusAfterSelect(opts)) term.current.focus()
     },
     [session],
@@ -732,6 +736,7 @@ export default function App() {
           activePane={activePane}
           activeSession={session}
           onSelectPane={handleSelectPane}
+          onFocusTerminal={focusTerminal}
           onRefresh={snapshot.refresh}
           onIntent={handleIntent}
           connection={status?.phase ?? null}
@@ -916,7 +921,7 @@ export default function App() {
           replyOpen={replyOpen}
           onToggleReply={() => showReply(!replyOpen)}
           onFocusReply={focusReply}
-          onFocusTerminal={() => term.current?.focus()}
+          onFocusTerminal={focusTerminal}
           onOpenCapture={() => setCaptureOpen(true)}
           onIntent={handleIntent}
         />

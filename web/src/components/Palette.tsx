@@ -256,7 +256,8 @@ export interface PaletteProps {
   groups: readonly SessionNode[]
   activePane: string | null
   activeSession: string | null
-  onSelectPane: (paneId: string, groupKey: string) => void
+  /** Called with `focus: false`: this is a modal. See `AfterClose`. */
+  onSelectPane: (paneId: string, groupKey: string, opts?: { focus?: boolean }) => void
   /**
    * The copy-mode control as it stands right now: which way it points, and what
    * the row says. Computed in App from the attached pane's `#{pane_mode}`, so
@@ -281,8 +282,8 @@ export interface PaletteProps {
   onFocusReply: () => void
   /**
    * Put the caret in the terminal. Called once, as this dialog closes over a
-   * pane it has just put into copy mode -- which is driven from the keyboard
-   * and useless without one.
+   * pane it has just moved to or put into copy mode, or over a reply box it has
+   * just put away: all three leave the terminal as the place to type.
    */
   onFocusTerminal: () => void
   /**
@@ -321,10 +322,10 @@ export function Palette({
 /**
  * What a row asked to happen once this dialog's focus scope lets go.
  *
- * Three rows need that moment, and not for the same thing -- two want a caret
- * placed, in different boxes, and one wants a panel mounted with the caret left
- * alone -- so the ref carries which, not a boolean. `null` is every other row:
- * Radix's own restore, untouched.
+ * Several rows need that moment, and not for the same thing -- some want a
+ * caret placed, in the terminal or in the reply box, and one wants a panel
+ * mounted with the caret left alone -- so the ref carries which, not a boolean.
+ * `null` is a dismissal or a management row: Radix's own restore, untouched.
  */
 type AfterClose = 'focus-reply' | 'focus-terminal' | 'open-capture'
 
@@ -356,7 +357,10 @@ type AfterClose = 'focus-reply' | 'focus-terminal' | 'open-capture'
   function run(action: PaletteAction) {
     switch (action.kind) {
       case 'pane':
-        onSelectPane(action.paneId, action.groupKey)
+        // The caret follows the move, but only once this dialog lets go of it:
+        // focus taken now is pulled back by the trap and then lost to `<body>`.
+        onSelectPane(action.paneId, action.groupKey, { focus: false })
+        afterClose.current = 'focus-terminal'
         break
       case 'toggle-copy': {
         const entering = !copy.inCopy
@@ -389,9 +393,11 @@ type AfterClose = 'focus-reply' | 'focus-terminal' | 'open-capture'
         // which in this app is `<body>`, because wterm replaces the terminal's
         // own element as it redraws and the saved node is gone by then. So the
         // one row whose entire purpose is handing the user something to type
-        // in would open a box and leave the caret nowhere. Only this row opts
-        // out; every other row's focus behaviour is left exactly as it was.
-        afterClose.current = 'focus-reply'
+        // in would open a box and leave the caret nowhere.
+        //
+        // Hiding it is the other direction: there is no box left to focus, so
+        // the keyboard goes back to the pane.
+        afterClose.current = replyOpen ? 'focus-terminal' : 'focus-reply'
         onToggleReply()
         break
       case 'open-capture':
@@ -426,8 +432,8 @@ type AfterClose = 'focus-reply' | 'focus-terminal' | 'open-capture'
         if (after === 'focus-terminal') {
           // Same two halves as the reply box below, aimed at the terminal: the
           // restore would put the caret on `<body>`, because wterm has replaced
-          // the node Radix saved, and copy mode with the keyboard nowhere is a
-          // mode whose arrows and `/` do nothing until you click.
+          // the node Radix saved, and a pane with the keyboard nowhere is one
+          // that ignores everything typed until you click it.
           event.preventDefault()
           onFocusTerminal()
           return

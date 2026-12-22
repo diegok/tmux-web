@@ -77,8 +77,7 @@ describe('pendingStep', () => {
 
 describe('focusAfterSelect', () => {
   it('hands the terminal the keyboard by default', () => {
-    // The sidebar row and the palette. Both take focus themselves -- a sidebar
-    // button keeps it, a closing palette leaves it on <body> -- so without this
+    // The desktop sidebar row: a clicked button keeps focus, so without this
     // you land on a pane and cannot type into it. Pinned from this side as
     // well as from the panel's, because a default that quietly became "only
     // when asked" is a worse regression than the bug the option exists for.
@@ -89,9 +88,9 @@ describe('focusAfterSelect', () => {
   })
 
   it('declines only when a caller says so', () => {
-    // The capture panel, and nothing else today: it is a modal, the focus
-    // scope owns focus while it is open, and on a phone taking it would raise
-    // the soft keyboard the panel exists to avoid.
+    // The modals: the focus scope owns focus while one is open. The palette and
+    // the phone's drawer hand it over as they close; the capture panel never
+    // does, because on a phone that raises the keyboard it exists to avoid.
     expect(focusAfterSelect({ focus: false })).toBe(false)
   })
 })

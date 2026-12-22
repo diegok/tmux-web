@@ -94,8 +94,8 @@ test('the header offers only the way out of copy mode, and it follows the pane',
   // has to leave the keyboard in the terminal. The palette is the only
   // deliberate way in now, and a palette row that asks for nothing leaves the
   // caret on `<body>`: Radix restores focus to whatever had it before the
-  // dialog, and wterm has replaced that node by then (`harness.ts` records the
-  // same thing for a pane pick). So this row asks; see `AfterClose`.
+  // dialog, and wterm has replaced that node by then. So this row asks; see
+  // `AfterClose`.
   // Asserted structurally rather than through a role locator, and that is a
   // measurement, not a preference: with copy mode on, the only textarea on the
   // page is wterm's own, inside `.wterm`, carrying `aria-hidden="true"` and no
@@ -260,10 +260,9 @@ test('a restarted daemon reconnects the tab to the same pane', async ({ page, tm
   await expect(page.getByText('agent-pane-marker').first()).toBeVisible()
 
   // And the first keystroke after the blip lands in that pane, which is the
-  // thing the ordering in `#opened` exists to guarantee. The click is not
-  // ceremony: selecting a pane in the sidebar leaves focus on the sidebar
-  // button, so without it this types into a button. See the note on
-  // `focusTerminal`.
+  // thing the ordering in `#opened` exists to guarantee. The click only fixes
+  // the starting point: where the caret is after a restart is not what this
+  // test is about.
   await focusTerminal(page)
   await page.keyboard.type("printf 'after-%s\\n' reconnect\n")
   await expect

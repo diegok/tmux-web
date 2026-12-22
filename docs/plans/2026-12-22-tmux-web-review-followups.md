@@ -5,17 +5,14 @@ found and deliberately not done. "Reproduced" and "traced" say how it was found.
 
 ## Fluidity
 
-- **A flood leaves a slow tab seconds behind.** What the kernel has accepted can
-  no longer be dropped. After 14s of flood the last screen took 2.8s to arrive
-  over 1.6 Mbit/s and 8s over 320 kbit/s (netem, 56ms each way). Limiting unsent
-  data (`TCP_NOTSENT_LOWAT`) is the thing to try. Measure on a shaped kernel
-  link: a userspace proxy hides megabytes in socket buffers and exaggerates it.
-- **A dead link looks alive until it is replaced**, 35 to 55s. A "checking"
-  state after the first unanswered question would say so.
 - **A stalled handshake shows "Connecting" until the browser gives up**, unless
   the page is hidden and shown again.
 - **Every poll re-renders App**, changed or not (`useSnapshot.ts`). Skipping
   identical states needs a timer for `copyControl`, which expires on a render.
+
+To measure any of this, shape a kernel link (`tc netem` inside `unshare -rn`). A
+userspace proxy hides megabytes in socket buffers and reports minutes of delay
+that no real link has.
 
 ## Bugs
 

@@ -756,6 +756,44 @@ describe('the bytes the server has not confirmed', () => {
     expect(transport.unacked).toHaveLength(0)
     expect(transport.unackedTruncated).toBe(false)
   })
+
+  // Focus reports, mouse reports and the terminal's own answers. The server
+  // counts them, so the offsets have to; nobody typed them, so nobody is owed
+  // them back.
+  it('counts bytes nobody typed without ever reporting them', () => {
+    const { transport, ws } = makeTransport()
+    ws.open()
+    transport.send('\x1b[I', { typed: false }) // 3 bytes
+    transport.send('hola')
+    transport.send('\x1b[O', { typed: false })
+    expect(text(transport.unacked)).toBe('hola')
+    ack(ws, 5)
+    expect(text(transport.unacked)).toBe('la')
+    ack(ws, 7)
+    expect(transport.unacked).toHaveLength(0)
+  })
+
+  it('is not truncated by losing bytes nobody typed', () => {
+    const { transport, ws } = makeTransport()
+    ws.open()
+    transport.send('m'.repeat(100), { typed: false })
+    transport.send('a'.repeat(UNACKED_LIMIT_BYTES))
+    expect(transport.unacked).toHaveLength(UNACKED_LIMIT_BYTES)
+    expect(transport.unackedTruncated).toBe(false)
+  })
+
+  it('remembers which input was outstanding when the tab moved, until it is confirmed', () => {
+    const { transport, ws } = makeTransport()
+    ws.open()
+    transport.noteMoved()
+    transport.send('hola')
+    expect(transport.unackedMoved).toBe(false)
+    transport.noteMoved()
+    transport.send('next')
+    expect(transport.unackedMoved).toBe(true)
+    ack(ws, 4)
+    expect(transport.unackedMoved).toBe(false)
+  })
 })
 
 // --- lifecycle the caller drives reconnection from --------------------------

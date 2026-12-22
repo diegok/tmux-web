@@ -143,6 +143,13 @@ export const GRID_MAX_COLS = 256
  */
 export const LAYOUT_CHANGE_GRACE_MS = 1_000
 
+/**
+ * How long input a dead socket lost waits for the new one to say which pane it
+ * is on. Past the daemon's 5s limit on each of the two tmux commands behind
+ * that answer; a `where` that failed sends nothing, so only a clock ends it.
+ */
+export const ORPHAN_WAIT_MS = 12_000
+
 /** First reconnect delay, doubling per consecutive failure. */
 export const BACKOFF_BASE_MS = 500
 
@@ -323,6 +330,32 @@ export async function probeSession(
  */
 export function isPaneId(s: string): boolean {
   return /^%\d+$/.test(s)
+}
+
+/**
+ * What wterm writes through the same callback as a keystroke with nobody at the
+ * keyboard: focus reports, on every tab switch under tmux's `focus-events on`,
+ * and SGR mouse reports, one per notch of a swipe.
+ */
+// oxlint-disable-next-line no-control-regex -- escape sequences are the subject
+const TERMINAL_REPORT = /^(?:\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm])+$/
+
+/** The markers a terminal puts round a paste, which nobody typed. */
+// oxlint-disable-next-line no-control-regex -- escape sequences are the subject
+const PASTE_MARKERS = /\x1b\[20[01]~/g
+
+/**
+ * Lost input as something a person can read. A lone Return would otherwise be
+ * an empty toast, and an arrow key a stray `[A`. Only for showing: what gets
+ * copied is the text itself.
+ */
+export function visibleInput(text: string): string {
+  return text.replace(/\p{Cc}/gu, (c) => {
+    if (c === '\n' || c === '\t') return c
+    if (c === '\r') return '⏎'
+    if (c === '\x7f') return '␡'
+    return c < ' ' ? String.fromCharCode(0x2400 + c.charCodeAt(0)) : c
+  })
 }
 
 /** Where this tab remembers the pane it was looking at, per base session. */
@@ -524,9 +557,9 @@ export interface TerminalSessionOptions {
    * be safely sent again -- handed back as text so the user can have it rather
    * than lose it.
    *
-   * It is only called when the replay was REFUSED. A replay that happens is
+   * It is only called when the text was NOT replayed. A replay that happens is
    * silent on purpose: the text appears in the pane, which is the whole answer.
-   * See `#settleOrphan` for the three conditions.
+   * See `#settleOrphan` for the conditions.
    */
   onLostInput?: (text: string) => void
   /** Called on every state change, including the first. */
@@ -591,17 +624,13 @@ export class TerminalSession {
    * was meant for.
    *
    * Held, not sent: see `#settleOrphan`. The pane is this tab's pane as of the
-   * close, which is a simplification worth naming -- bytes typed before a
-   * mid-typing pane switch would be attributed to the pane switched TO. In
-   * practice an ack follows every frame within milliseconds, so what is
-   * outstanding at a close is what was typed in the last moments before it,
-   * and the simplification costs a refused replay rather than a misdirected
-   * one, because a refusal is what a mismatch produces.
+   * close, which says nothing about bytes typed before a switch to it, so those
+   * make the whole orphan not `replayable`; so does a truncated journal.
    */
-  #orphan: { bytes: Uint8Array; pane: string | null; truncated: boolean } | null = null
+  #orphan: { bytes: Uint8Array; pane: string | null; replayable: boolean } | null = null
 
   /**
-   * Whether anything has been written since the current socket opened. It is
+   * Whether the user has typed anything since the current socket opened. It is
    * what stops a replay from landing BEHIND input the user has already typed,
    * which would reorder their own text under them.
    */
@@ -683,6 +712,8 @@ export class TerminalSession {
 
   #resizeTimer: ReturnType<typeof setTimeout> | null = null
   #retryTimer: ReturnType<typeof setTimeout> | null = null
+  /** Hands the orphan back if this socket never confirms a pane. */
+  #orphanTimer: ReturnType<typeof setTimeout> | null = null
   /**
    * The wake probe's answer deadline, and its in-flight flag: non-null means a
    * `where` is outstanding on a socket we are not sure is alive.
@@ -795,8 +826,10 @@ export class TerminalSession {
     globalThis.document?.removeEventListener('focusin', this.#onFocusIn)
     globalThis.document?.removeEventListener('focusout', this.#onFocusOut)
     this.#clearTimers()
+    if (this.#transport) this.#rescue(this.#transport)
     this.#transport?.close(1000, 'tab closed')
     this.#transport = null
+    this.#abandonOrphan()
     this.#phase = 'closed'
     this.#emit()
   }
@@ -811,13 +844,15 @@ export class TerminalSession {
    * keystroke cannot overtake the select and reach the wrong pane.
    */
   write(data: string | Uint8Array): boolean {
-    if (this.#phase !== 'ready' || !this.#transport?.send(data)) {
-      this.#noteDrop()
+    // Reports and answers go out like anything else, but losing one is nothing
+    // to tell the user about. See `#feeding` and TERMINAL_REPORT.
+    const typed = !this.#feeding && !(typeof data === 'string' && TERMINAL_REPORT.test(data))
+    if (this.#phase !== 'ready' || !this.#transport?.send(data, { typed })) {
+      if (typed) this.#noteDrop()
       return false
     }
-    // Before any replay could be, so a replay never overtakes it -- but only
-    // when this is the user. See `#feeding`.
-    if (!this.#feeding) this.#typedSinceOpen = true
+    // Before any replay could be, so a replay never overtakes it.
+    if (typed) this.#typedSinceOpen = true
     return true
   }
 
@@ -931,6 +966,12 @@ export class TerminalSession {
       console.warn('terminal: refusing to select non-pane target', pane)
       return false
     }
+    const moved = pane !== this.#pane
+    // Typed at the pane being left, whichever one a reconnect lands on.
+    if (moved) this.#transport?.noteMoved()
+    // Either the orphan was meant for somewhere else, or the answer it is
+    // waiting for is about to be ignored. Nothing would settle it after this.
+    if (moved || this.#awaitingWhere) this.#abandonOrphan()
     this.#pane = pane
     this.#writePane(pane)
     // The user has answered "where am I" by moving, so a reply still in flight
@@ -1157,6 +1198,9 @@ export class TerminalSession {
     // which until now had no idea which pane it was showing. See
     // `Transport.where`.
     this.#awaitingWhere = transport.where()
+    if (this.#orphan) {
+      this.#orphanTimer = setTimeout(() => this.#abandonOrphan(), ORPHAN_WAIT_MS)
+    }
 
     this.#phase = 'ready'
     this.#emit()
@@ -1204,6 +1248,7 @@ export class TerminalSession {
   #rescue(dead: Transport): void {
     const bytes = dead.unacked
     if (bytes.length === 0) return
+    const replayable = !dead.unackedTruncated && !dead.unackedMoved
     const previous = this.#orphan
     if (previous) {
       const joined = new Uint8Array(previous.bytes.length + bytes.length)
@@ -1212,53 +1257,70 @@ export class TerminalSession {
       this.#orphan = {
         bytes: joined,
         pane: this.#pane,
-        truncated: previous.truncated || dead.unackedTruncated,
+        // `select()` gives an orphan back before the pane can change under it,
+        // so a mismatch should not get here. It must never replay if it does.
+        replayable: replayable && previous.replayable && previous.pane === this.#pane,
       }
       return
     }
-    this.#orphan = { bytes, pane: this.#pane, truncated: dead.unackedTruncated }
+    this.#orphan = { bytes, pane: this.#pane, replayable }
   }
 
   /**
    * Decide what becomes of the orphaned input now that the daemon has said
    * which pane this tab is on.
    *
-   * Three conditions, and all three are about safety rather than tidiness:
+   * Every condition is about safety rather than tidiness:
    *
    *  - THE SAME PANE. A reconnect starts a new throwaway session, which lands
    *    on the group's first window. Bytes typed at one agent's prompt can
    *    therefore arrive at another agent's shell, where a trailing Return runs
-   *    them. This is the condition that matters; the other two are about not
-   *    making a mess of the text itself.
+   *    them. Text typed before a move to this pane fails it too.
    *  - NOTHING TYPED YET. A replay has to go in front of what the user types
    *    next, or their own sentence comes out interleaved.
    *  - NOT TRUNCATED. A fragment of a command line is a different command.
+   *  - PLAIN TEXT. No Return, no control byte, no escape sequence. Unconfirmed
+   *    is not undelivered: the ack may be what the link lost, and then this is
+   *    a second delivery. A second Return answers a second question.
+   *
+   * What that last one leaves is accepted: plain text whose ack was lost does
+   * appear twice. It is on screen, at a prompt, and nothing has run it.
    *
    * When any of them fails the text goes back to the user instead, which is
    * the whole point: the old behaviour was to lose it silently.
    */
   #settleOrphan(pane: string): void {
-    const orphan = this.#orphan
+    const orphan = this.#takeOrphan()
     if (!orphan) return
-    this.#orphan = null
 
     // `pane` is a confirmed pane id, so an orphan with no pane of its own
     // fails this comparison without needing a null check of its own.
-    const safe = orphan.pane === pane && !this.#typedSinceOpen && !orphan.truncated
+    const safe =
+      orphan.replayable &&
+      orphan.pane === pane &&
+      !this.#typedSinceOpen &&
+      !/\p{Cc}/u.test(new TextDecoder().decode(orphan.bytes))
     if (safe && this.#transport?.send(orphan.bytes)) return
     this.#handBack(orphan.bytes)
   }
 
   /** Give up on replaying and hand the text to the user. */
   #abandonOrphan(): void {
+    const orphan = this.#takeOrphan()
+    if (orphan) this.#handBack(orphan.bytes)
+  }
+
+  /** Whoever takes the orphan decides its fate, so its clock stops here. */
+  #takeOrphan() {
+    if (this.#orphanTimer) clearTimeout(this.#orphanTimer)
+    this.#orphanTimer = null
     const orphan = this.#orphan
-    if (!orphan) return
     this.#orphan = null
-    this.#handBack(orphan.bytes)
+    return orphan
   }
 
   #handBack(bytes: Uint8Array): void {
-    const text = new TextDecoder().decode(bytes)
+    const text = new TextDecoder().decode(bytes).replace(PASTE_MARKERS, '')
     if (text !== '') this.#opts.onLostInput?.(text)
   }
 
@@ -1277,6 +1339,11 @@ export class TerminalSession {
     if (this.#wakeProbe) {
       clearTimeout(this.#wakeProbe)
       this.#wakeProbe = null
+    }
+    // The next socket gets a full wait of its own.
+    if (this.#orphanTimer) {
+      clearTimeout(this.#orphanTimer)
+      this.#orphanTimer = null
     }
 
     if (!shouldReconnect(event)) {
@@ -1352,6 +1419,8 @@ export class TerminalSession {
     this.#transport = null
     this.#phase = 'gone'
     this.#retryDelayMs = 0
+    // As in `#closed`: no socket is coming to confirm a pane.
+    this.#abandonOrphan()
     this.#emit()
   }
 
@@ -1393,6 +1462,8 @@ export class TerminalSession {
     // on a stopped session, which calls `#connect()` -- a socket, an attach
     // and a throwaway tmux session that nothing is left alive to close.
     if (this.#wakeProbe) clearTimeout(this.#wakeProbe)
+    if (this.#orphanTimer) clearTimeout(this.#orphanTimer)
+    this.#orphanTimer = null
     this.#resizeTimer = null
     this.#retryTimer = null
     this.#wakeProbe = null
@@ -1683,8 +1754,9 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
       // is the user's own sentence, it is nowhere else now, and a toast that
       // faded after four seconds would be the same loss with extra steps.
       onLostInput: (text) => {
-        toast.warning('This never reached tmux', {
-          description: text,
+        // "May": the ack can be what was lost, and then the text did arrive.
+        toast.warning('This may not have reached tmux', {
+          description: visibleInput(text),
           duration: Infinity,
           closeButton: true,
           action: { label: 'Copy', onClick: () => void writeTerminalClipboard(text) },

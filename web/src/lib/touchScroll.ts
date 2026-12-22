@@ -123,6 +123,13 @@ export const MIN_FLICK_PX_PER_MS = 0.3
  */
 export const MAX_FLICK_PX_PER_MS = 6
 
+/**
+ * How long the finger may have been still when it leaves and still be throwing.
+ * A finger at rest sends no moves, so the last two samples keep saying how fast
+ * it WAS going; past this, they are history. A few missed frames, no more.
+ */
+export const FLICK_STALE_MS = 60
+
 /** Below this speed a glide has arrived. */
 export const GLIDE_STOP_PX_PER_MS = 0.02
 
@@ -484,11 +491,12 @@ export function installSwipeScroll(
     }
   }
 
-  const release = (): void => {
+  /** The finger is gone; `thrown` is whether it was still moving as it went. */
+  const release = (thrown: boolean): void => {
     if (active !== -1 && host.hasPointerCapture(active)) host.releasePointerCapture(active)
     active = -1
     // Before `scroller.end()`, which clears the accumulator the glide feeds.
-    if (scroller.engaged && prevT !== lastT) {
+    if (thrown && scroller.engaged && prevT !== lastT) {
       const velocity = (lastY - prevY) / (lastT - prevT)
       if (glide.start(velocity)) {
         glideAt = 0
@@ -551,7 +559,12 @@ export function installSwipeScroll(
 
   const onUp = (event: PointerEvent): void => {
     if (event.pointerId !== active) return
-    release()
+    release(event.timeStamp - lastT <= FLICK_STALE_MS)
+  }
+
+  // The browser took the gesture away; nobody threw anything.
+  const onCancel = (event: PointerEvent): void => {
+    if (event.pointerId === active) release(false)
   }
 
   // `touch-action` is what stops the browser claiming the gesture before the
@@ -566,14 +579,14 @@ export function installSwipeScroll(
   host.addEventListener('pointerdown', onDown)
   host.addEventListener('pointermove', onMove)
   host.addEventListener('pointerup', onUp)
-  host.addEventListener('pointercancel', onUp)
+  host.addEventListener('pointercancel', onCancel)
   return () => {
     stopGlide()
     host.style.touchAction = previousTouchAction
     host.removeEventListener('pointerdown', onDown)
     host.removeEventListener('pointermove', onMove)
     host.removeEventListener('pointerup', onUp)
-    host.removeEventListener('pointercancel', onUp)
+    host.removeEventListener('pointercancel', onCancel)
     if (frame !== 0) cancelAnimationFrame(frame)
   }
 }

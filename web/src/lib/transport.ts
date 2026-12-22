@@ -49,10 +49,12 @@
  * So the daemon now acknowledges input by the cumulative count of bytes it has
  * handed to the pty (`wsAckType` in internal/front/ws.go), and `unacked` is
  * what this socket wrote and was never told about. The caller decides what to
- * do with it, and it must decide carefully: replaying it blind is the hazard
- * described above -- a reconnect lands on the group's first window, so bytes
- * typed at one agent's prompt could be typed into another's shell. The pane has
- * to be confirmed first. See the reconnect handling in `@/components/Terminal`.
+ * do with it, and it must decide carefully. An ack can be lost on the link its
+ * input survived, so unconfirmed is not undelivered. And replaying blind is the
+ * hazard described above -- a reconnect lands on the group's first window, so
+ * bytes typed at one agent's prompt could be typed into another's shell. The
+ * pane has to be confirmed first. See the reconnect handling in
+ * `@/components/Terminal`.
  *
  * ## Keepalive
  *
@@ -167,6 +169,25 @@ export interface TransportOptions {
   now?: () => number
 }
 
+/** What the caller knows about a write that the bytes themselves do not say. */
+export interface SendOptions {
+  /**
+   * False for bytes the terminal produced by itself. The daemon counts them, so
+   * the ack arithmetic does too, but `unacked` never contains them. Default true.
+   */
+  typed?: boolean
+}
+
+/** One write, waiting for the daemon to confirm it. */
+interface JournalEntry {
+  /** Cumulative offset of the first byte. */
+  start: number
+  bytes: Uint8Array
+  typed: boolean
+  /** The tab moved to another pane while this was outstanding. */
+  moved: boolean
+}
+
 /** Where a Transport is in its one and only life. */
 export type TransportState = 'connecting' | 'open' | 'closed'
 
@@ -212,7 +233,7 @@ export class Transport {
    * holds, so a caller that reuses its own buffer cannot rewrite them, and
    * nothing here ever writes to them.
    */
-  #journal: { start: number; bytes: Uint8Array }[] = []
+  #journal: JournalEntry[] = []
 
   /** Total length of #journal, kept rather than recomputed per keystroke. */
   #journalBytes = 0
@@ -300,8 +321,8 @@ export class Transport {
   }
 
   /**
-   * The input this socket wrote that the daemon never confirmed reaching the
-   * pty. Empty on a healthy socket, because an ack follows every frame.
+   * What the user typed that the daemon never confirmed reaching the pty.
+   * Empty on a healthy socket, because an ack follows every frame.
    *
    * A snapshot, freshly allocated per call: the caller is going to hold it
    * across a reconnect. Read it after the socket has closed and it is the text
@@ -309,13 +330,27 @@ export class Transport {
    * anywhere.
    */
   get unacked(): Uint8Array {
-    const out = new Uint8Array(this.#journalBytes)
+    const typed = this.#journal.filter((entry) => entry.typed)
+    const out = new Uint8Array(typed.reduce((n, entry) => n + entry.bytes.length, 0))
     let at = 0
-    for (const entry of this.#journal) {
+    for (const entry of typed) {
       out.set(entry.bytes, at)
       at += entry.bytes.length
     }
     return out
+  }
+
+  /**
+   * The tab is moving to another pane. Whatever is outstanding was typed at the
+   * one it is leaving, and stays marked until it is confirmed.
+   */
+  noteMoved(): void {
+    for (const entry of this.#journal) entry.moved = true
+  }
+
+  /** Whether any of `unacked` was typed before the tab last moved. */
+  get unackedMoved(): boolean {
+    return this.#journal.some((entry) => entry.typed && entry.moved)
   }
 
   /**
@@ -342,11 +377,11 @@ export class Transport {
    * that a terminal's uplink (keystrokes and the occasional paste) cannot fill
    * would trade a theoretical problem for silently losing what the user typed.
    */
-  send(data: string | Uint8Array): boolean {
+  send(data: string | Uint8Array, { typed = true }: SendOptions = {}): boolean {
     const bytes = typeof data === 'string' ? encoder.encode(data) : data
-    if (bytes.length <= MAX_DATA_PAYLOAD) return this.#write(FRAME_DATA, bytes)
+    if (bytes.length <= MAX_DATA_PAYLOAD) return this.#write(FRAME_DATA, bytes, typed)
     for (let i = 0; i < bytes.length; i += MAX_DATA_PAYLOAD) {
-      if (!this.#write(FRAME_DATA, bytes.subarray(i, i + MAX_DATA_PAYLOAD))) {
+      if (!this.#write(FRAME_DATA, bytes.subarray(i, i + MAX_DATA_PAYLOAD), typed)) {
         return false
       }
     }
@@ -412,7 +447,7 @@ export class Transport {
     this.#ws.close(code, reason)
   }
 
-  #write(kind: number, payload: Uint8Array): boolean {
+  #write(kind: number, payload: Uint8Array, typed = false): boolean {
     if (!this.connected) return false
     const frame = new Uint8Array(payload.length + 1)
     frame[0] = kind
@@ -428,13 +463,13 @@ export class Transport {
     // prevents is the array growing without bound while #journalBytes stays 0
     // and the cap therefore never trims -- invisible through this class's
     // surface, and still a leak.
-    if (kind === FRAME_DATA && payload.length > 0) this.#journalSent(frame.subarray(1))
+    if (kind === FRAME_DATA && payload.length > 0) this.#journalSent(frame.subarray(1), typed)
     return true
   }
 
   /** Record input written to the socket, dropping the oldest if over the cap. */
-  #journalSent(bytes: Uint8Array): void {
-    this.#journal.push({ start: this.#sentBytes, bytes })
+  #journalSent(bytes: Uint8Array, typed: boolean): void {
+    this.#journal.push({ start: this.#sentBytes, bytes, typed, moved: false })
     this.#sentBytes += bytes.length
     this.#journalBytes += bytes.length
     while (this.#journalBytes > UNACKED_LIMIT_BYTES) {
@@ -448,7 +483,7 @@ export class Transport {
         head.start += over
         this.#journalBytes -= over
       }
-      this.#truncated = true
+      if (head.typed) this.#truncated = true
     }
   }
 

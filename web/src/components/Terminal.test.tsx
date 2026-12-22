@@ -11,6 +11,7 @@ import {
   ConnectionPill,
   GRID_MAX_COLS,
   LAYOUT_CHANGE_GRACE_MS,
+  ORPHAN_WAIT_MS,
   RESIZE_DEBOUNCE_MS,
   SESSION_PROBE_TIMEOUT_MS,
   TerminalSession,
@@ -23,6 +24,7 @@ import {
   snapshotHasSession,
   suppressesResize,
   terminalUrl,
+  visibleInput,
 } from './Terminal'
 import type { PaneStorage, SessionPresence, TerminalStatus } from './Terminal'
 
@@ -2475,6 +2477,218 @@ describe('input that never reached tmux', () => {
     openOn('%1')
 
     expect(lost).toEqual([])
+  })
+
+  /** Lose a socket and let the backoff open the next one. */
+  function drop(ws: MockWebSocket) {
+    ws.emitClose(1006)
+    vi.advanceTimersByTime(20_000)
+    return MockWebSocket.last
+  }
+
+  // An ack can die on the link its input survived, so a resend may be a second
+  // delivery. Twice "hola" is a typo; twice "yes\r" is a second answer.
+  it.each(['yes\r', 'a\nb', '\x03', '\x1b[A', '\t', '\x7f'])(
+    'hands %j back rather than sending it twice',
+    (typed) => {
+      vi.useFakeTimers()
+      const { term, lost } = makeSession()
+      term.start()
+      const first = openOn('%1')
+      term.write(typed)
+
+      drop(first)
+      const second = openOn('%1')
+
+      expect(sent(second)).toEqual([])
+      expect(lost).toEqual([typed])
+    },
+  )
+
+  it('hands a paste back without the brackets the terminal put round it', () => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write('\x1b[200~pasted\x1b[201~')
+    drop(first)
+    openOn('%1')
+    expect(lost).toEqual(['pasted'])
+  })
+
+  // The stall is invisible, so the natural thing to do is tap another pane.
+  it.each([['%2'], ['%2', '%1']])(
+    'does not follow the user to another pane (%s %s)',
+    (...taps: string[]) => {
+      vi.useFakeTimers()
+      const { term, lost } = makeSession()
+      term.start()
+      const first = openOn('%1')
+      term.write('hola')
+      for (const pane of taps) term.select(pane)
+
+      drop(first)
+      const second = openOn(taps.at(-1) ?? '')
+
+      expect(sent(second)).toEqual([])
+      expect(lost).toEqual(['hola'])
+    },
+  )
+
+  it('is still replayed after a move, when what preceded the move had arrived', () => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write('hola')
+    serverControl(first, { type: 'ack', bytes: 4 })
+    term.select('%2')
+    term.write('dos')
+
+    drop(first)
+    expect(sent(openOn('%2'))).toEqual(['dos'])
+    expect(lost).toEqual([])
+  })
+
+  // The second socket dies holding only what the terminal wrote by itself,
+  // which used to be enough to refile the first one's text under the new pane.
+  it('does not follow a tap made while the socket was down, through a second loss', () => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession({ onData: () => void term.write('\x1b[4;732;1000t') })
+    term.start()
+    const first = openOn('%1')
+    term.write('uno')
+    first.emitClose(1006)
+    term.select('%2')
+    expect(lost).toEqual(['uno'])
+
+    vi.advanceTimersByTime(20_000)
+    const second = MockWebSocket.last
+    second.open()
+    serverData(second, new TextEncoder().encode('x'))
+    drop(second)
+    expect(sent(openOn('%2'))).toEqual([])
+    expect(lost).toEqual(['uno'])
+  })
+
+  // The tap makes the pending `where` answer inert, and that answer was the
+  // only thing that would ever have settled it.
+  it.each(['%1', '%2'])('is handed back by a tap on %s before the pane is confirmed', (pane) => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write('hola')
+    const second = drop(first)
+    second.open()
+    term.select(pane)
+    expect(lost).toEqual(['hola'])
+
+    serverControl(second, { type: 'pane', pane })
+    drop(second)
+    expect(sent(openOn(pane))).toEqual([])
+    expect(lost).toEqual(['hola'])
+  })
+
+  it('is handed back when nothing ever confirms the pane', () => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write('hola')
+    const second = drop(first)
+    second.open()
+    vi.advanceTimersByTime(ORPHAN_WAIT_MS - 1)
+    expect(lost).toEqual([])
+    vi.advanceTimersByTime(1)
+    expect(lost).toEqual(['hola'])
+
+    serverControl(second, { type: 'pane', pane: '%1' })
+    expect(sent(second)).toEqual([])
+  })
+
+  it('is handed back when the session turns out to be gone', async () => {
+    vi.useFakeTimers()
+    const { term, lost, probe } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write('hola')
+    first.emitClose(1006)
+    await probe.answer('gone')
+    expect(lost).toEqual(['hola'])
+  })
+
+  it('is handed back when the tab leaves the session, on or between sockets', () => {
+    vi.useFakeTimers()
+    const live = makeSession()
+    live.term.start()
+    openOn('%1')
+    live.term.write('hola')
+    live.term.stop()
+    expect(live.lost).toEqual(['hola'])
+
+    const down = makeSession()
+    down.term.start()
+    const ws = openOn('%1')
+    down.term.write('hola')
+    ws.emitClose(1006)
+    down.term.stop()
+    expect(down.lost).toEqual(['hola'])
+  })
+
+  // `focus-events on` makes wterm write these on every tab switch, and a swipe
+  // writes the mouse ones, all through the same callback as a keystroke.
+  const REPORTS = ['\x1b[I', '\x1b[O', '\x1b[<64;10;20M', '\x1b[<0;10;20m']
+
+  it.each(REPORTS)('is not what the report %j is', (report) => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    expect(term.write(report)).toBe(true)
+    expect(sent(first)).toEqual([report])
+
+    first.emitClose(1006)
+    expect(term.write(report)).toBe(false)
+    expect(term.status.inputDropped).toBe(false)
+    vi.advanceTimersByTime(20_000)
+    expect(sent(openOn('%1'))).toEqual([])
+    expect(lost).toEqual([])
+  })
+
+  it.each(REPORTS)('is still replayed past the report %j on the new socket', (report) => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession()
+    term.start()
+    const first = openOn('%1')
+    term.write(report)
+    term.write('hola')
+    const second = drop(first)
+    second.open()
+    term.write(report)
+    serverControl(second, { type: 'pane', pane: '%1' })
+    expect(sent(second)).toEqual([report, 'hola'])
+    expect(lost).toEqual([])
+  })
+
+  it('does not include what the terminal answered by itself', () => {
+    vi.useFakeTimers()
+    const { term, lost } = makeSession({ onData: () => void term.write('\x1b[4;732;1000t') })
+    term.start()
+    const first = openOn('%1')
+    serverData(first, new TextEncoder().encode('x'))
+    term.write('hola\r')
+    drop(first)
+    openOn('%1')
+    expect(lost).toEqual(['hola\r'])
+  })
+})
+
+describe('visibleInput', () => {
+  it('makes a lost Return or arrow readable, and leaves text and line breaks alone', () => {
+    expect(visibleInput('yes\r')).toBe('yes⏎')
+    expect(visibleInput('\x1b[A\x03\x7f')).toBe('␛[A␃␡')
+    expect(visibleInput('año\n\tb')).toBe('año\n\tb')
   })
 })
 

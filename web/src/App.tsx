@@ -64,6 +64,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { copyControl, copyControlState } from '@/lib/copyMode'
 import { onHeaderSettingsChange, useHeaderSettings } from '@/lib/headerSettings'
 import type { CopyFlip } from '@/lib/copyMode'
+import { installKeyboardInset } from '@/lib/keyboardInset'
 import { newSessionPrompt, runManage } from '@/lib/manage'
 import { reportScrollTarget, scrollTargetFor } from '@/lib/scrollGain'
 import type { ManageAction, MenuIntent } from '@/lib/manage'
@@ -276,8 +277,24 @@ export default function App() {
    */
   const replyInput = useRef<HTMLTextAreaElement>(null)
   const focusReply = useCallback(() => replyInput.current?.focus(), [])
-  /** For the modals that navigate, as they close. See `focusAfterSelect`. */
-  const focusTerminal = useCallback(() => term.current?.focus(), [])
+  /**
+   * The caret after navigating, for the modals as they close too (see
+   * `focusAfterSelect`). Not on a touch screen: there it raises the keyboard
+   * over the pane, and arriving at one is more often to read than to type. A
+   * tap on the terminal is how a phone says it wants to.
+   */
+  const focusTerminal = useCallback(() => {
+    if (!window.matchMedia('(hover: none) and (pointer: coarse)').matches) term.current?.focus()
+  }, [])
+
+  /** The terminal's place in the column, and the terminal in it. */
+  const terminalFrame = useRef<HTMLDivElement>(null)
+  const terminalBox = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const [frame, box] = [terminalFrame.current, terminalBox.current]
+    const shell = frame?.closest<HTMLElement>('[data-slot="sidebar-inset"]')
+    return frame && box && shell ? installKeyboardInset(shell, frame, box) : undefined
+  }, [])
 
   const { groups, loaded } = snapshot
 
@@ -331,7 +348,7 @@ export default function App() {
     switch (pendingStep(pendingPane, status)) {
       case 'replay':
         term.current?.select(pendingPane)
-        if (pendingFocus.current) term.current?.focus()
+        if (pendingFocus.current) focusTerminal()
         break
       case 'landed':
         // The one setState in an effect that oxlint would rather not see, and
@@ -343,7 +360,7 @@ export default function App() {
         setPendingPane(null)
         break
     }
-  }, [pendingPane, status])
+  }, [pendingPane, status, focusTerminal])
 
   const handleSelectPane = useCallback(
     (paneId: string, groupKey: string, opts?: SelectPaneOptions) => {
@@ -367,9 +384,9 @@ export default function App() {
       // terminal. The modal callers opt out, because focus taken under their
       // trap does not stick; the palette and the phone's drawer hand it over as
       // they close instead. See `focusAfterSelect`.
-      if (focusAfterSelect(opts)) term.current.focus()
+      if (focusAfterSelect(opts)) focusTerminal()
     },
-    [session],
+    [session, focusTerminal],
   )
 
   // The pane the sidebar highlights and the breadcrumb describes: what the
@@ -869,22 +886,26 @@ export default function App() {
             the toggle's own resize through.
           */}
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="min-h-0 flex-1">
-              {target ? (
-                <Terminal
-                  session={target}
-                  label={sessionName ?? target}
-                  onStatusChange={setStatus}
-                  ref={term}
-                />
-              ) : (
-                <NoSession
-                  loaded={loaded}
-                  onNewSession={() =>
-                    dispatchPrompt({ type: 'open', spec: newSessionPrompt() })
-                  }
-                />
-              )}
+            {/* Two boxes, so a soft keyboard can shorten the outer one and leave
+                the terminal its size. See `lib/keyboardInset.ts`. */}
+            <div ref={terminalFrame} className="relative min-h-0 flex-1 overflow-hidden">
+              <div ref={terminalBox} className="absolute inset-x-0 top-0 h-full">
+                {target ? (
+                  <Terminal
+                    session={target}
+                    label={sessionName ?? target}
+                    onStatusChange={setStatus}
+                    ref={term}
+                  />
+                ) : (
+                  <NoSession
+                    loaded={loaded}
+                    onNewSession={() =>
+                      dispatchPrompt({ type: 'open', spec: newSessionPrompt() })
+                    }
+                  />
+                )}
+              </div>
             </div>
             {/*
               There when the user has asked for it, and never because of what

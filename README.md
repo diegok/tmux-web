@@ -373,7 +373,8 @@ session and are therefore shared with anyone else attached:
   the top-left corner of the window and the rest simply is not there, which is
   what makes vim look broken in a browser narrower than the terminal beside it.
   Two things deliberately do *not* travel: a phone's soft keyboard opening,
-  which would otherwise drag everyone's window down to keyboard height, and any
+  which would otherwise drag everyone's window down to keyboard height (the
+  terminal slides up to keep the cursor in view instead), and any
   other resize that arrives while a box outside the terminal has the caret. What
   does travel is a resize you asked for, the reply box's own toggle included.
 - **Copy mode** — scrolling back in the browser scrolls the local view too.

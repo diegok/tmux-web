@@ -3,8 +3,9 @@
  * -- from every door this app has, and past the focus trap that two of them put
  * in the way.
  *
- * Nothing here calls `focusTerminal()`: typing straight after the pick is the
- * assertion. It is read with `capture-pane`, because `document.activeElement`
+ * On a laptop nothing here calls `focusTerminal()`: typing straight after the
+ * pick is the assertion. On a phone the opposite is: focus raises a keyboard
+ * over the pane, so it waits for a tap. It is read with `capture-pane`, because `document.activeElement`
  * cannot say *which* pane the bytes reached.
  */
 
@@ -152,7 +153,7 @@ function breadcrumbText(page: Page) {
 test.describe('on a phone-sized viewport', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
 
-  test('choosing a pane in the drawer closes it and leaves the keyboard in the pane', async ({
+  test('choosing a pane in the drawer closes it, and a tap is what brings the keyboard', async ({
     page,
     tmuxWeb,
   }) => {
@@ -165,6 +166,15 @@ test.describe('on a phone-sized viewport', () => {
     const openDrawer = async () => {
       await page.getByRole('button', { name: 'Toggle Sidebar' }).first().tap()
       await expect(drawer).toBeVisible()
+    }
+
+    // Focus is the keyboard here, so arriving must not take it. The wait is for
+    // the closing drawer, whose focus hand-over is the last thing to happen.
+    const arrivedWithoutKeyboard = async () => {
+      await page.waitForTimeout(300)
+      expect(await caretInTerminal(page)).toBe(false)
+      // Not a tap: in a split window that would also choose the pane under it.
+      await page.locator('.wterm textarea').focus()
     }
 
     // Things that are not navigation leave it open.
@@ -183,7 +193,7 @@ test.describe('on a phone-sized viewport', () => {
     await windowRow(page, 'near').tap()
     await expect(drawer).toHaveCount(0)
     await expect(breadcrumb(page)).toContainText('near')
-    await expect.poll(() => caretInTerminal(page)).toBe(true)
+    await arrivedWithoutKeyboard()
     await typingReaches(page, tmuxWeb, near, 'from-window-row')
 
     // A pane row under a split window.
@@ -191,7 +201,7 @@ test.describe('on a phone-sized viewport', () => {
     await openDrawer()
     await drawer.getByRole('button', { name: /pane 1/ }).tap()
     await expect(drawer).toHaveCount(0)
-    await expect.poll(() => caretInTerminal(page)).toBe(true)
+    await arrivedWithoutKeyboard()
     await typingReaches(page, tmuxWeb, second, 'from-pane-row')
 
     // And a window in another session, over a new socket.
@@ -201,7 +211,7 @@ test.describe('on a phone-sized viewport', () => {
     await expect(breadcrumb(page)).toContainText('far')
     await expect(page.getByText('from-pane-row-arrived')).toHaveCount(0)
     await expect(pill(page)).toHaveCount(0)
-    await expect.poll(() => caretInTerminal(page)).toBe(true)
+    await arrivedWithoutKeyboard()
     await typingReaches(page, tmuxWeb, far, 'from-other-session')
   })
 })

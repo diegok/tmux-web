@@ -92,6 +92,11 @@ func (s *Server) Args(args ...string) []string {
 func (s *Server) TryRun(args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("tmux", s.Args(args...)...)
+	// tmux fixes default-shell from the environment of whoever starts the
+	// server. The developer's own shell runs their rc files in every test pane:
+	// half a second of start-up that keys sent early can lose a race with, and
+	// a line in their history per send-keys. The e2e harness pins the same.
+	cmd.Env = append(os.Environ(), "SHELL=/bin/sh")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if msg := strings.TrimRight(stderr.String(), "\n"); msg != "" {

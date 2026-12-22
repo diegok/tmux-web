@@ -212,7 +212,7 @@ func (h *TerminalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// an HTTP status the browser can act on, rather than as a socket that opens
 	// and dies a moment later with the reason painted into the terminal.
 	ctx, cancel := context.WithTimeout(r.Context(), wsTmuxTimeout)
-	_, err := h.tm.Run(ctx, "has-session", "-t", target)
+	_, err := h.tm.Run(ctx, "has-session", "-t", tmux.LiteralArg(target))
 	cancel()
 	if err != nil {
 		slog.Info("terminal refused: no such tmux session", "session", base, "target", target, "err", err)
@@ -220,23 +220,34 @@ func (h *TerminalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		// The library's own origin check is turned off because allowsOrigin
-		// above has already run and is strictly stricter. Layering the two
-		// would be worse than it looks: coder/websocket authorizes any request
-		// whose Origin host matches the Host header, and treats a request with
-		// no Origin at all as authorized, so it is not the boundary this
-		// endpoint needs -- and standing behind allowsOrigin it would mask a
-		// bug in it. With it off, every origin rule this handler has is one its
-		// own tests can reach; a suffix comparison slipped into allowsOrigin
-		// fails TestWebSocketRejectsForeignOrigins instead of being quietly
-		// caught by the library.
-		InsecureSkipVerify: true,
-	})
+	conn, err := websocket.Accept(w, r, wsAcceptOptions())
 	if err != nil {
 		return // Accept has already written the response
 	}
 	h.serve(r.Context(), conn, target, r.RemoteAddr)
+}
+
+// wsAcceptOptions is how every terminal socket is upgraded.
+func wsAcceptOptions() *websocket.AcceptOptions {
+	return &websocket.AcceptOptions{
+		// The library's own origin check is turned off because allowsOrigin has
+		// already run and is strictly stricter. Layering the two would be worse
+		// than it looks: coder/websocket authorizes any request whose Origin host
+		// matches the Host header, and treats a request with no Origin at all as
+		// authorized, so it is not the boundary this endpoint needs -- and
+		// standing behind allowsOrigin it would mask a bug in it. With it off,
+		// every origin rule this handler has is one its own tests can reach; a
+		// suffix comparison slipped into allowsOrigin fails
+		// TestWebSocketRejectsForeignOrigins instead of being quietly caught by
+		// the library.
+		InsecureSkipVerify: true,
+
+		// A terminal repaint is mostly the previous repaint, so the window has to
+		// carry over between messages. Measured on a simulated 120KB/s link with
+		// a 113ms RTT: how stale the screen is, p50, went from 1653ms to 84ms.
+		// It costs about 1.2MB of memory per connection.
+		CompressionMode: websocket.CompressionContextTakeover,
+	}
 }
 
 // wsSessionTarget turns the ?session= value into a tmux target.
@@ -356,6 +367,11 @@ var wsConnSeq atomic.Int64
 // side has of a stalled link while it is still up: a peer that has stopped
 // draining shows up as seconds here long before the connection dies.
 //
+// The byte counts are message sizes before compression, not traffic on the wire:
+// the library deflates below this and does not say what a frame came to. They
+// say how much tmux painted, not how much of the link it used. slowest_write
+// does cover the wire, plus the deflating.
+//
 // Atomics rather than a mutex: these are written on the per-frame path, which
 // already does a syscall, and read once from a defer that races nothing.
 type wsStats struct {
@@ -381,8 +397,8 @@ type wsStats struct {
 	slowestPing atomic.Int64
 }
 
-// noteRead counts one inbound frame. n is the frame as it arrived, prefix byte
-// included: this is traffic on the wire, not payload delivered to the PTY.
+// noteRead counts one inbound frame. n is the whole message, prefix byte
+// included, after inflating: not payload delivered to the PTY.
 func (s *wsStats) noteRead(n int, now time.Time) {
 	s.framesIn.Add(1)
 	s.bytesIn.Add(int64(n))
@@ -520,11 +536,13 @@ func (h *TerminalHandler) serve(ctx context.Context, conn *websocket.Conn, targe
 	}
 
 	cancel()
+	// Before the wait: the read loop may be parked writing a paste into a pty
+	// nobody drains any more, which cancel does not reach and Close does.
+	sess.Close()
 	// Nothing this handler started outlives it. Without the wait, a client that
 	// vanished would leave three parked goroutines and, through the session
 	// they hold, a tmux client per abandoned tab.
 	wg.Wait()
-	sess.Close()
 	_ = conn.CloseNow()
 }
 

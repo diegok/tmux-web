@@ -84,7 +84,7 @@ func (s *server) capturePane(w http.ResponseWriter, r *http.Request) {
 		writeManageError(ctx, w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, captureResponse{
+	writeJSONGzip(w, r, http.StatusOK, captureResponse{
 		PaneID:     paneID,
 		Text:       text,
 		Lines:      lines,

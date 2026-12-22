@@ -1,6 +1,7 @@
 package front
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -132,6 +133,7 @@ type server struct {
 	manage    Manager
 	terminal  http.Handler
 	assets    fs.FS
+	gzipped   map[string]gzipAsset // by the same names as assets
 	baseURL   string
 	spaBuilt  bool
 
@@ -225,6 +227,7 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 		manage:    cfg.Manage,
 		terminal:  cfg.Terminal,
 		assets:    assets,
+		gzipped:   gzipAssets(assets),
 		baseURL:   strings.TrimRight(cfg.BaseURL, "/"),
 		spaBuilt:  spaAvailable(assets),
 	}
@@ -352,6 +355,9 @@ func (s *server) asset(w http.ResponseWriter, r *http.Request) {
 	// cache in the deployment that should be holding them.
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	if !s.serveFile(w, r, name) {
+		// http.Error keeps this header, and a missing bundle is not missing for
+		// a year: a rollback brings it back.
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "not found", http.StatusNotFound)
 	}
 }
@@ -368,6 +374,17 @@ func (s *server) serveFile(w http.ResponseWriter, r *http.Request, name string) 
 	f.Close()
 	if err != nil || st.IsDir() {
 		return false
+	}
+	if gz, ok := s.gzipped[name]; ok {
+		w.Header().Add("Vary", "Accept-Encoding") // on the plain answer too
+		// A range is served from the plain file: offsets into the compressed
+		// bytes are not offsets into it.
+		if r.Header.Get("Range") == "" && acceptsGzip(r) {
+			w.Header().Set("Content-Type", gz.ctype)
+			w.Header().Set("Content-Encoding", "gzip")
+			http.ServeContent(w, r, name, st.ModTime(), bytes.NewReader(gz.body))
+			return true
+		}
 	}
 	http.ServeFileFS(w, r, s.assets, name)
 	return true
@@ -582,7 +599,7 @@ type snapshotResponse struct {
 // No tmux server at all is not a failure. Snapshot reports it as an empty
 // result with no error, so a machine where tmux has never started answers 200
 // with zero panes, and the frontend offers to create a session.
-func (s *server) snapshot(w http.ResponseWriter, _ *http.Request) {
+func (s *server) snapshot(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.snapshots.Latest(), s.snapshots.Err()
 	if err != nil && len(rows) == 0 {
 		writeError(w, http.StatusServiceUnavailable, "cannot read the tmux server: "+err.Error())
@@ -597,7 +614,7 @@ func (s *server) snapshot(w http.ResponseWriter, _ *http.Request) {
 		body.Error = err.Error()
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, body)
+	writeJSONGzip(w, r, http.StatusOK, body)
 }
 
 // -- devices ----------------------------------------------------------------
@@ -649,7 +666,7 @@ func (s *server) listDevices(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+	writeJSONGzip(w, r, http.StatusOK, map[string]any{"devices": out})
 }
 
 // mintDevice issues an enrollment link, the same operation the CLI performs

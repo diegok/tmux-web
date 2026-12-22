@@ -1026,9 +1026,8 @@ func TestAFailedManagementVerbStillForcesThePoll(t *testing.T) {
 }
 
 // A request turned away before it reaches a handler forces nothing. The poll
-// costs a tmux fork and a capture per agent pane, and an unauthenticated or
-// unconfirmed request has changed nothing for it to catch up with -- so this is
-// what keeps the forced poll from being reachable without the device cookie.
+// costs a tmux fork, and an unauthenticated or unconfirmed request has changed
+// nothing for it to catch up with -- so this is what keeps the forced poll from being reachable without the device cookie.
 func TestARequestThatNeverReachedTmuxForcesNoPoll(t *testing.T) {
 	for _, c := range []struct {
 		name, method, target, body string

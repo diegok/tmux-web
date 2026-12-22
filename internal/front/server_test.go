@@ -1580,8 +1580,8 @@ func TestAWedgedCaptureSaysSoInsteadOfHanging(t *testing.T) {
 //
 // Every management verb forces one, because it changed the tree and the
 // browser is about to re-fetch it. This changed nothing, and the poll is not
-// free: it is a tmux fork plus a capture per agent pane, and the panel's
-// Recapture button is a thing the owner can lean on.
+// free: it is a tmux fork, and the panel's Recapture button is a thing the
+// owner can lean on.
 func TestACaptureForcesNoPoll(t *testing.T) {
 	f := newFixture(t, withManager(&deadlineManager{}))
 

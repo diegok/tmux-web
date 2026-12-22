@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/diegok/tmux-web/internal/front"
 	"github.com/diegok/tmux-web/internal/ptybridge"
+	"github.com/diegok/tmux-web/internal/tmux"
 	"github.com/diegok/tmux-web/internal/tmux/testutil"
 )
 
@@ -406,6 +407,21 @@ func TestWebSocketAttachesToARenamedSessionByIDOrLiveName(t *testing.T) {
 	byName := f.dial(t, wsCanonical, "?session="+url.QueryEscape("api"))
 	wsWrite(t, byName, ptybridge.EncodeData([]byte("echo by-name-ok\r")))
 	wsReadUntil(t, byName, "by-name-ok", 10*time.Second)
+}
+
+// tmux ends a command at an argument whose last byte is ";", so the existence
+// check used to ask about a session named "build" and answer 404 for "build;".
+func TestWebSocketAttachesToASessionWhoseNameEndsInASemicolon(t *testing.T) {
+	f := defaultWSFixture(t)
+	f.srv.Run(t, "new-session", "-d", "-s", tmux.LiteralArg("build;"))
+
+	c := f.dial(t, wsCanonical, "?session="+url.QueryEscape("build;"))
+	tab := f.tabSession(t)
+	if got := f.srv.Run(t, "display-message", "-p", "-t", "="+tab+":", "#{session_group}"); got != "build;" {
+		t.Errorf("the tab joined group %q, want build;", got)
+	}
+	wsWrite(t, c, ptybridge.EncodeData([]byte("echo semi-ok\r")))
+	wsReadUntil(t, c, "semi-ok", 10*time.Second)
 }
 
 // --- round trip ------------------------------------------------------------

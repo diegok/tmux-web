@@ -11,6 +11,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/diegok/tmux-web/internal/tmux"
+	"golang.org/x/sys/unix"
 )
 
 // outputBuffer bounds how much PTY output may queue for a slow client, in
@@ -133,8 +134,14 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	cmd.Env = env
 
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cfg.Cols, Rows: cfg.Rows})
+	blocking, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cfg.Cols, Rows: cfg.Rows})
 	if err != nil {
+		return nil, err
+	}
+	f, err := nonblocking(blocking)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return nil, err
 	}
 
@@ -147,6 +154,28 @@ func Open(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	go s.pump()
 	return s, nil
+}
+
+// nonblocking trades the pty master creack/pty returns for one the runtime
+// poller drives, and closes the original.
+//
+// creack/pty calls File.Fd, which puts the descriptor in blocking mode for good.
+// Close cannot interrupt a Read or Write on such a file, so a paste into a
+// session that had just died parked its goroutine, and a thread, forever.
+//
+// A duplicate, because an os.File does not go back to the poller once Fd has
+// been called on it. Nothing may call Fd on the result; see Resize.
+func nonblocking(f *os.File) (*os.File, error) {
+	defer f.Close()
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, os.NewSyscallError("fcntl", err)
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, os.NewSyscallError("setnonblock", err)
+	}
+	return os.NewFile(uintptr(fd), f.Name()), nil
 }
 
 // SessionName is the name of this tab's throwaway tmux session.
@@ -207,8 +236,20 @@ func (s *Session) Overflowed() bool { return s.overflow.Load() }
 func (s *Session) Write(b []byte) (int, error) { return s.pty.Write(b) }
 
 // Resize tells the tmux client the browser terminal changed size.
+//
+// Not pty.Setsize, which calls File.Fd and would undo nonblocking.
 func (s *Session) Resize(cols, rows uint16) error {
-	return pty.Setsize(s.pty, &pty.Winsize{Cols: cols, Rows: rows})
+	conn, err := s.pty.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := conn.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Col: cols, Row: rows})
+	}); err != nil {
+		return err
+	}
+	return os.NewSyscallError("ioctl", ioctlErr)
 }
 
 // SelectPane navigates this tab's own session only.

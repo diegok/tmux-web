@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -615,4 +616,53 @@ func windowSize(t *testing.T, srv *testutil.Server, session string) string {
 	t.Helper()
 	return srv.Run(t, "display-message", "-p", "-t", "="+session+":",
 		"#{window_width}x#{window_height}")
+}
+
+// Close has to reach a Write that is parked because nothing is reading the
+// other end. It only can on a non-blocking descriptor, and creack/pty hands
+// back -- and, on every resize, restores -- a blocking one.
+//
+// Stopping the tmux server is what parks the write on cue.
+func TestCloseInterruptsABlockedWrite(t *testing.T) {
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24")
+	pid, err := strconv.Atoi(srv.Run(t, "display-message", "-p", "#{pid}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := open(t, srv, ptybridge.Config{TmuxArgs: srv.Args(), Base: "work", Cols: 80, Rows: 24})
+	if err := s.Resize(90, 30); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	resume := sync.OnceFunc(func() { _ = syscall.Kill(pid, syscall.SIGCONT) })
+	t.Cleanup(resume)
+
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := s.Write([]byte(strings.Repeat("x", 1_000_000)))
+		wrote <- err
+	}()
+	select {
+	case err := <-wrote:
+		t.Fatalf("the write finished (%v) with nobody reading: nothing is being tested", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	closed := make(chan struct{})
+	go func() { defer close(closed); s.Close() }()
+	select {
+	case err := <-wrote:
+		if err == nil {
+			t.Error("an interrupted write reported success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("Close left the write blocked")
+	}
+	resume()
+	<-closed
 }

@@ -33,7 +33,7 @@ func NewSessionName() string {
 // afterwards in that client's context.
 func AttachArgs(base, name string) []string {
 	return []string{
-		"new-session", "-t", base, "-s", name,
+		"new-session", "-t", LiteralArg(base), "-s", name,
 		";", "set", "destroy-unattached", "on",
 		";", "set", "status", "off",
 		";", "set", "mouse", "on",
@@ -107,20 +107,28 @@ func (c *Client) Sweep(ctx context.Context) error {
 // A name only this client uses keeps the change scoped to the browser.
 const TermName = "tmux-web-256color"
 
-// hyperlinkFeature is the terminal-features entry that lets OSC 8 through.
-const hyperlinkFeature = TermName + ":hyperlinks"
-
-// EnableHyperlinks tells the tmux server that TermName clients can render OSC 8
-// links, so a URL emitted by gh, delta or eza arrives at the browser as a real
-// anchor instead of being stripped.
+// webFeatures is what the web client's terminal can do that tmux will not assume.
 //
-// Without it tmux sends zero OSC 8 sequences to the web client: the link is in
-// the grid (capture-pane -e shows it) and dropped on the way out. Measured.
+//   - hyperlinks lets OSC 8 through, so a URL emitted by gh, delta or eza
+//     arrives at the browser as a real anchor instead of being stripped.
+//     Without it tmux sends none: the link is in the grid (capture-pane -e
+//     shows it) and dropped on the way out. Measured.
+//   - sync brackets each redraw in DECSET 2026, so the browser can paint it
+//     whole rather than as it arrives. Measured on 3.8 with `seq 1 300`: no
+//     blocks without it, five with.
+var webFeatures = []string{"hyperlinks", "sync"}
+
+// EnableHyperlinks tells the tmux server what TermName clients can render: OSC 8
+// links, and synchronized output. The name is the first of webFeatures and
+// predates the second.
 //
 // Appended, never assigned: a bare `set -s` would replace the server's whole
 // terminal-features list, discarding the entries tmux ships for xterm, screen
-// and rxvt. And appended only once -- `set -sa` does not deduplicate, so
-// calling this per attach would grow the list by one entry per browser tab.
+// and rxvt. And only what is missing is appended -- `set -sa` does not
+// deduplicate, so calling this per attach would otherwise grow the list by one
+// entry per browser tab. Per feature rather than per entry, because a tmux
+// server outlives the daemon: one an older build gave only hyperlinks gets a
+// second entry with the rest, and tmux adds up every entry that matches a TERM.
 func (c *Client) EnableHyperlinks(ctx context.Context) error {
 	out, err := c.Run(ctx, "show", "-s", "terminal-features")
 	if err != nil {
@@ -131,11 +139,34 @@ func (c *Client) EnableHyperlinks(ctx context.Context) error {
 		}
 		return err
 	}
-	if strings.Contains(out, hyperlinkFeature) {
+	missing := missingFeatures(out)
+	if len(missing) == 0 {
 		return nil
 	}
 	// The leading comma is what makes this an append to the option's own list
 	// rather than a new array entry that happens to parse.
-	_, err = c.Run(ctx, "set", "-sa", "terminal-features", ","+hyperlinkFeature)
+	_, err = c.Run(ctx, "set", "-sa", "terminal-features",
+		","+TermName+":"+strings.Join(missing, ":"))
 	return err
+}
+
+// missingFeatures is the webFeatures that no TermName entry in a
+// `show -s terminal-features` listing carries. Each line is
+// `terminal-features[N] term:feature:feature`.
+func missingFeatures(listing string) []string {
+	have := map[string]bool{}
+	for _, line := range strings.Split(listing, "\n") {
+		if _, list, ok := strings.Cut(line, TermName+":"); ok {
+			for _, f := range strings.Split(list, ":") {
+				have[f] = true
+			}
+		}
+	}
+	var missing []string
+	for _, f := range webFeatures {
+		if !have[f] {
+			missing = append(missing, f)
+		}
+	}
+	return missing
 }

@@ -36,6 +36,24 @@ func NewClient(base []string) *Client { return &Client{base: base} }
 // panePath stats it and falls back to a live read; see there.
 func (c *Client) UsePathCache(f func(paneID string) (string, bool)) { c.paths = f }
 
+// LiteralArg makes a value somebody else wrote safe as ONE argument of a tmux
+// command: a name, a label, a directory, text to type.
+//
+// tmux ends a command at any argv element whose last byte is ";", and unescapes
+// one ending in `\;`, before the command sees either. So "build;" loses its
+// last byte, and anywhere but last it also turns the rest of the command line
+// into a second command. Only the final byte matters: escaping it covers a
+// value that ends in `\;` too, and a ";" further in is already literal.
+//
+// Never for a separator, which is a ";" that means it -- hence a call at each
+// value rather than a pass over every argument in command.
+func LiteralArg(s string) string {
+	if head, ok := strings.CutSuffix(s, ";"); ok {
+		return head + `\;`
+	}
+	return s
+}
+
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "tmux", append(append([]string{}, c.base...), args...)...)
 }

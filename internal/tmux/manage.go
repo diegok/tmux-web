@@ -71,12 +71,12 @@ func (c *Client) NewSession(ctx context.Context, name, path string) (string, err
 	if err := ValidateSessionName(name); err != nil {
 		return "", fmt.Errorf("new session: %w", err)
 	}
-	args := []string{"new-session", "-d", "-s", name, "-P", "-F", "#{session_id}"}
+	args := []string{"new-session", "-d", "-s", LiteralArg(name), "-P", "-F", "#{session_id}"}
 	if path != "" {
 		if err := checkDir(path); err != nil {
 			return "", fmt.Errorf("new session %q: %w", name, err)
 		}
-		args = append(args, "-c", path)
+		args = append(args, "-c", LiteralArg(path))
 	}
 	return c.Run(ctx, args...)
 }
@@ -142,10 +142,10 @@ func (c *Client) newWindow(ctx context.Context, sessionID, name, fromPane string
 		if err != nil {
 			return "", fmt.Errorf("new window: %w", err)
 		}
-		args = append(args, "-c", dir)
+		args = append(args, "-c", LiteralArg(dir))
 	}
 	if name != "" {
-		args = append(args, "-n", name)
+		args = append(args, "-n", LiteralArg(name))
 	}
 	return c.Run(ctx, args...)
 }
@@ -189,7 +189,7 @@ func (c *Client) ResumeAgent(ctx context.Context, sessionID, fromPane, agent str
 		return "", fmt.Errorf("resume %s: %w", agent, err)
 	}
 	args := []string{"new-window", "-t", sessionID, "-P", "-F", "#{window_id}",
-		"-c", dir, "-n", agent}
+		"-c", LiteralArg(dir), "-n", agent}
 	return c.Run(ctx, append(args, argv...)...)
 }
 
@@ -229,7 +229,7 @@ func (c *Client) splitPane(ctx context.Context, paneID, direction string, detach
 	if detached {
 		args = append(args, "-d")
 	}
-	args = append(args, "-t", paneID, "-c", dir, "-P", "-F", "#{pane_id}")
+	args = append(args, "-t", paneID, "-c", LiteralArg(dir), "-P", "-F", "#{pane_id}")
 	return c.Run(ctx, args...)
 }
 
@@ -263,7 +263,7 @@ func (c *Client) RenameSession(ctx context.Context, sessionID, name string) erro
 	// ValidateSessionName refuses a leading "-" first, so nothing reachable
 	// gets this far. It is the second lock, kept because the first one is a
 	// validator someone may one day relax.
-	_, err := c.Run(ctx, "rename-session", "-t", sessionID, "--", name)
+	_, err := c.Run(ctx, "rename-session", "-t", sessionID, "--", LiteralArg(name))
 	return err
 }
 
@@ -276,7 +276,7 @@ func (c *Client) RenameWindow(ctx context.Context, windowID, name string) error 
 		return fmt.Errorf("rename window %s: %w", windowID, err)
 	}
 	// "--" for the same unpinnable reason as in RenameSession.
-	_, err := c.Run(ctx, "rename-window", "-t", windowID, "--", name)
+	_, err := c.Run(ctx, "rename-window", "-t", windowID, "--", LiteralArg(name))
 	return err
 }
 
@@ -320,9 +320,10 @@ func (c *Client) SetLabel(ctx context.Context, paneID, label string) error {
 	}
 	// No "--". Unlike a new name, an option value is the second positional
 	// argument and tmux never re-scans it for flags: verified that a label of
-	// "-x", "-p", "-t" or "--" is stored verbatim. A flag terminator here would
+	// "-x", "-p", "-t" or "--" is stored verbatim. (A trailing ";" is another
+	// matter, and LiteralArg's.) A flag terminator here would
 	// be code no test could ever fail on.
-	_, err := c.Run(ctx, "set", "-p", "-t", paneID, LabelOption, label)
+	_, err := c.Run(ctx, "set", "-p", "-t", paneID, LabelOption, LiteralArg(label))
 	return err
 }
 

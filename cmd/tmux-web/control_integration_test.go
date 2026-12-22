@@ -248,3 +248,48 @@ func TestRunStartsSomethingThePanesListingThenShows(t *testing.T) {
 	}
 	t.Fatalf("panes never showed %s running sleep:\n%s", pane, listing)
 }
+
+// tmux takes a final ";" in an argument as its command separator, so text
+// ending in one arrived without it, and exited 0. cat shows what the pane was
+// really given; the "|" after each text is a second send, and pins that the
+// semicolon is the last thing before it.
+func TestTypeDeliversATrailingSemicolon(t *testing.T) {
+	for _, tc := range []struct{ name, flag, text string }{
+		{"text", "--text", "fi;"},
+		{"escaped", "--text", `find . -exec ls {} \;`},
+		{"only a semicolon", "--text", ";"},
+		{"key", "--key", ";"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testutil.NewServer(t)
+			srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "cat")
+			caller := srv.Run(t, "display-message", "-p", "-t", "work:0", "#{pane_id}")
+			pane := srv.Run(t, "split-window", "-t", caller, "-P", "-F", "#{pane_id}", "cat")
+			for _, args := range [][]string{{tc.flag, tc.text, pane}, {"--text", "|", pane}} {
+				var out, errb bytes.Buffer
+				if code := runType(args, &out, &errb, paneEnv(srv, caller), dialControl); code != 0 {
+					t.Fatalf("type %q exited %d: %s", args, code, errb.String())
+				}
+			}
+			screen := waitForScreen(t, srv, pane, "|")
+			if got := strings.TrimSpace(screen); got != tc.text+"|" {
+				t.Errorf("the pane was given %q, want %q", got, tc.text+"|")
+			}
+		})
+	}
+}
+
+func TestRunDeliversATrailingSemicolon(t *testing.T) {
+	srv := testutil.NewServer(t)
+	srv.Run(t, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "/bin/sh")
+	srv.Run(t, "set-option", "-g", "default-shell", "/bin/sh")
+	caller := srv.Run(t, "display-message", "-p", "-t", "work:0", "#{pane_id}")
+
+	// find refuses an -exec with no terminator, so the output needs the `\;`.
+	var out, errb bytes.Buffer
+	code := runRun([]string{"--split", `find / -maxdepth 0 -exec printf 'RAN%s\n' IT \;`}, &out, &errb, paneEnv(srv, caller), dialControl)
+	if code != 0 {
+		t.Fatalf("run exited %d: %s", code, errb.String())
+	}
+	waitForScreen(t, srv, strings.TrimSpace(out.String()), "RANIT")
+}

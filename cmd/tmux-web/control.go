@@ -773,7 +773,7 @@ func runType(args []string, stdout, stderr io.Writer, getenv func(string) string
 	if given["key"] {
 		// NO -l: this one argument is a key NAME, and tmux's own table is what
 		// turns "C-c" into one byte. With -l it would be three characters.
-		if _, err := c.Run(ctx, "send-keys", "-t", target, *key); err != nil {
+		if _, err := c.Run(ctx, "send-keys", "-t", target, tmux.LiteralArg(*key)); err != nil {
 			return controlFail(stderr, "type", fmt.Errorf("pane %s was not sent %s: %w", target, *key, err))
 		}
 		return 0
@@ -805,8 +805,9 @@ func sendText(ctx context.Context, c controlClient, target, body string, enter b
 	// -l AND --, both load-bearing. -l says every argument after it is
 	// characters rather than key names, so a text of "Enter" types the word;
 	// -- ends tmux's own option parsing, so a text of "-l" or "--help" reaches
-	// the pane instead of being read as a flag of send-keys.
-	if _, err := c.Run(ctx, "send-keys", "-l", "-t", target, "--", body); err != nil {
+	// the pane instead of being read as a flag of send-keys. Neither saves a
+	// final ";", which tmux takes as its command separator: see LiteralArg.
+	if _, err := c.Run(ctx, "send-keys", "-l", "-t", target, "--", tmux.LiteralArg(body)); err != nil {
 		return fmt.Errorf("pane %s was not sent the text: %w", target, err)
 	}
 	if enter {

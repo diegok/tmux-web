@@ -243,8 +243,9 @@ func wsAcceptOptions() *websocket.AcceptOptions {
 		InsecureSkipVerify: true,
 
 		// A terminal repaint is mostly the previous repaint, so the window has to
-		// carry over between messages. Measured on a simulated 120KB/s link with
-		// a 113ms RTT: how stale the screen is, p50, went from 1653ms to 84ms.
+		// carry over between messages. Measured on a simulated 40KB/s link with a
+		// 113ms RTT, watching an agent-like pane: how stale the screen is, p50,
+		// went from 673ms to 87ms. On a link with room to spare it changes nothing.
 		// It costs about 1.2MB of memory per connection.
 		CompressionMode: websocket.CompressionContextTakeover,
 	}

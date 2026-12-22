@@ -44,7 +44,8 @@
 
 import { useSyncExternalStore } from 'react'
 
-import type { SettingsStore } from './terminalSettings'
+import { deviceStorage, readItem, writeItem } from './storage'
+import type { StorageLike } from './storage'
 
 /** Per device, like the terminal's own settings, and for the same reason. */
 export const HEADER_SETTINGS_KEY = 'tmux-web:header'
@@ -58,19 +59,6 @@ export interface HeaderSettings {
 
 /** Both on, on every device. See the header. */
 export const DEFAULT_HEADER_SETTINGS: HeaderSettings = { showJump: true, showReply: true }
-
-/**
- * Site data can be blocked outright (a private window, an embedded webview),
- * and then even *reaching* for `localStorage` throws. Same contract as
- * `defaultStore` in `terminalSettings.ts`.
- */
-function defaultStore(): SettingsStore | null {
-  try {
-    return globalThis.localStorage ?? null
-  } catch {
-    return null
-  }
-}
 
 function isFlag(v: unknown): v is boolean {
   return typeof v === 'boolean'
@@ -101,12 +89,8 @@ export function parseHeaderSettings(raw: string | null): HeaderSettings {
 }
 
 /** Load the settings. A store that refuses or throws reads as the defaults. */
-export function readHeaderSettings(store: SettingsStore | null = defaultStore()): HeaderSettings {
-  try {
-    return parseHeaderSettings(store?.getItem(HEADER_SETTINGS_KEY) ?? null)
-  } catch {
-    return DEFAULT_HEADER_SETTINGS
-  }
+export function readHeaderSettings(store: StorageLike | null = deviceStorage()): HeaderSettings {
+  return parseHeaderSettings(readItem(store, HEADER_SETTINGS_KEY))
 }
 
 /**
@@ -115,18 +99,14 @@ export function readHeaderSettings(store: SettingsStore | null = defaultStore())
  */
 export function writeHeaderSettings(
   s: HeaderSettings,
-  store: SettingsStore | null = defaultStore(),
+  store: StorageLike | null = deviceStorage(),
 ): void {
-  try {
-    store?.setItem(HEADER_SETTINGS_KEY, JSON.stringify(s))
-  } catch {
-    // Quota, or a browser that blocked site data. See defaultStore.
-  }
+  writeItem(store, HEADER_SETTINGS_KEY, JSON.stringify(s))
 }
 
 // --- the store --------------------------------------------------------------
 
-let store: SettingsStore | null = defaultStore()
+let store: StorageLike | null = deviceStorage()
 let settings: HeaderSettings | null = null
 const watchers = new Set<() => void>()
 const listeners = new Set<(next: HeaderSettings, prev: HeaderSettings) => void>()
@@ -195,7 +175,7 @@ export function setHeaderSettings(patch: Partial<HeaderSettings>): void {
  * state. Passing `null` means "no storage at all"; omitting it means
  * `localStorage`.
  */
-export function resetHeaderSettings(s: SettingsStore | null = defaultStore()): void {
+export function resetHeaderSettings(s: StorageLike | null = deviceStorage()): void {
   store = s
   settings = null
   for (const cb of watchers) cb()

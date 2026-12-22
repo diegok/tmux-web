@@ -40,6 +40,14 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { browserFetch, errorSentence } from './http'
+import type { FetchLike } from './http'
+import { deviceStorage, readItem, writeItem } from './storage'
+import type { StorageLike } from './storage'
+
+// `Terminal.tsx` takes the type from here, beside `fetchSnapshot`.
+export type { FetchLike }
+
 /** Where the cached snapshot lives. Same origin: the daemon serves this SPA. */
 export const SNAPSHOT_URL = '/api/snapshot'
 
@@ -343,9 +351,6 @@ export function parseSnapshot(body: unknown): SnapshotPayload {
   }
 }
 
-/** Injectable for tests; defaults to the global. */
-export type FetchLike = (url: string, init: RequestInit) => Promise<Response>
-
 /**
  * One poll.
  *
@@ -356,7 +361,7 @@ export type FetchLike = (url: string, init: RequestInit) => Promise<Response>
  */
 export async function fetchSnapshot(
   signal: AbortSignal,
-  fetchImpl: FetchLike = ((url, init) => globalThis.fetch(url, init)) as FetchLike,
+  fetchImpl: FetchLike = browserFetch,
 ): Promise<SnapshotPayload> {
   const res = await fetchImpl(SNAPSHOT_URL, {
     signal,
@@ -366,14 +371,10 @@ export async function fetchSnapshot(
     credentials: 'same-origin',
   })
   if (!res.ok) {
-    let message = `snapshot request failed (${res.status})`
-    try {
-      const body = (await res.json()) as { error?: unknown }
-      if (typeof body?.error === 'string' && body.error !== '') message = body.error
-    } catch {
-      // Plain-text or empty body: the status is all there is to say.
-    }
-    throw new SnapshotFetchError(message, res.status)
+    throw new SnapshotFetchError(
+      (await errorSentence(res)) ?? `snapshot request failed (${res.status})`,
+      res.status,
+    )
   }
   return parseSnapshot(await res.json())
 }
@@ -868,34 +869,12 @@ export function seenKey(serverStart: string, paneId: string): string {
   return `${serverStart}:${paneId}`
 }
 
-/** Just enough of `Storage` to be swapped for a fake in a test. */
-export interface StorageLike {
-  getItem(key: string): string | null
-  setItem(key: string, value: string): void
-}
-
-/**
- * `localStorage`, or null where there is none.
- *
- * Absent under vitest's node environment, and a *throw* rather than an absence
- * in a browser with site data blocked -- Safari's private mode is the usual
- * one. Both mean the same thing here: the device forgets which finishes it has
- * been shown, every badge reappears once, and nothing else changes.
- */
-function defaultStorage(): StorageLike | null {
-  try {
-    return globalThis.localStorage ?? null
-  } catch {
-    return null
-  }
-}
-
 /** Load `seen`. A corrupt or foreign value reads as empty rather than throwing. */
 export function readSeen(
-  storage: StorageLike | null = defaultStorage(),
+  storage: StorageLike | null = deviceStorage(),
 ): SeenMap {
   try {
-    const raw = storage?.getItem(SEEN_STORAGE_KEY)
+    const raw = readItem(storage, SEEN_STORAGE_KEY)
     if (!raw) return {}
     const parsed: unknown = JSON.parse(raw)
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
@@ -912,13 +891,9 @@ export function readSeen(
 /** Persist `seen`. A storage that refuses the write costs the memory, nothing more. */
 export function writeSeen(
   seen: SeenMap,
-  storage: StorageLike | null = defaultStorage(),
+  storage: StorageLike | null = deviceStorage(),
 ): void {
-  try {
-    storage?.setItem(SEEN_STORAGE_KEY, JSON.stringify(seen))
-  } catch {
-    // Quota, or a browser that blocked site data. See defaultStorage.
-  }
+  writeItem(storage, SEEN_STORAGE_KEY, JSON.stringify(seen))
 }
 
 /**

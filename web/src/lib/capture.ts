@@ -28,7 +28,8 @@
  * try/catch inside a component, where no test reaches it.
  */
 
-import type { FetchLike } from '@/lib/useSnapshot'
+import { browserFetch } from '@/lib/http'
+import type { FetchLike } from '@/lib/http'
 import { PANES_URL, refusal } from '@/lib/manage'
 
 /** One capture, exactly as the daemon sends it. */
@@ -64,8 +65,6 @@ export function captureUrl(paneId: string, lines?: number): string {
   const base = `${PANES_URL}/${encodeURIComponent(paneId)}/capture`
   return lines === undefined ? base : `${base}?lines=${encodeURIComponent(String(lines))}`
 }
-
-const browserFetch: FetchLike = (url, init) => globalThis.fetch(url, init)
 
 /** Fetch one pane's scrollback. This never throws. */
 export async function fetchCapture(

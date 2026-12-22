@@ -73,6 +73,8 @@ import type { KeyboardEvent, Ref } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { readItem, writeItem } from '@/lib/storage'
+import type { StorageLike } from '@/lib/storage'
 
 /** One thing to put on the wire. `end-mode` is a control message; `data` is bytes. */
 export type ReplyFrame = { kind: 'end-mode'; pane: string } | { kind: 'data'; bytes: string }
@@ -269,19 +271,6 @@ export function showReplyBox(view: {
 /** Where this browser remembers whether it wants the box. */
 export const REPLY_OPEN_KEY = 'tmux-web:reply-open'
 
-/**
- * The little of `localStorage` this file uses.
- *
- * Structural so the rules above can be tested under vitest's node environment,
- * where there is no `localStorage` to seed -- and so a browser that refuses one
- * is a plain object that throws, rather than something only a real Safari
- * private window could produce.
- */
-export interface ReplyOpenStore {
-  getItem(key: string): string | null
-  setItem(key: string, value: string): void
-}
-
 /** What goes in the store. One character, and unambiguous when it comes back. */
 const REPLY_OPEN_VALUE = '1'
 
@@ -303,42 +292,18 @@ export function replyOpenFromStored(raw: string | null): boolean {
  * Read the memory. Closed for a browser that has never answered, and closed
  * for one that refuses to be asked.
  *
- * The try/catch is not defensive habit: Safari in a private window throws on
- * the property access itself, and Firefox with site data blocked throws on
- * `getItem`. Both are supported ways to use this app, and the cost of either is
- * a toggle that does not stick -- never a page that fails to render.
+ * `localStorage` (see `deviceStorage`) and not the `sessionStorage` the pane and
+ * the session are filed under: those describe where a *tab* is pointing and are
+ * meant to be forgotten when it closes. This describes the device -- a phone
+ * that wants the box and a laptop that does not -- so it outlives the tab.
  */
-export function readReplyOpen(store: ReplyOpenStore | null): boolean {
-  try {
-    return replyOpenFromStored(store?.getItem(REPLY_OPEN_KEY) ?? null)
-  } catch {
-    return false
-  }
+export function readReplyOpen(store: StorageLike | null): boolean {
+  return replyOpenFromStored(readItem(store, REPLY_OPEN_KEY))
 }
 
-/** Remember it, or fail to and carry on. See `readReplyOpen` for who throws. */
-export function writeReplyOpen(store: ReplyOpenStore | null, open: boolean): void {
-  try {
-    store?.setItem(REPLY_OPEN_KEY, open ? REPLY_OPEN_VALUE : '0')
-  } catch {
-    /* see above */
-  }
-}
-
-/**
- * This browser's store, or null where there is none to have.
- *
- * `localStorage` and not the `sessionStorage` the pane and the session are
- * filed under: those describe where a *tab* is pointing and are meant to be
- * forgotten when it closes. This describes the device -- a phone that wants the
- * box and a laptop that does not -- so it outlives the tab.
- */
-export function replyOpenStorage(): ReplyOpenStore | null {
-  try {
-    return globalThis.localStorage ?? null
-  } catch {
-    return null
-  }
+/** Remember it. */
+export function writeReplyOpen(store: StorageLike | null, open: boolean): void {
+  writeItem(store, REPLY_OPEN_KEY, open ? REPLY_OPEN_VALUE : '0')
 }
 
 /** Why the box is open, which is the whole of what decides the keyboard. */

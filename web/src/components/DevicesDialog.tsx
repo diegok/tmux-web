@@ -54,7 +54,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import type { FetchLike } from '@/lib/useSnapshot'
+import { browserFetch, errorSentence } from '@/lib/http'
+import type { FetchLike } from '@/lib/http'
 
 /** The devices collection. Listing is a GET, minting a POST, revoking a DELETE. */
 export const DEVICES_URL = '/api/devices'
@@ -100,8 +101,6 @@ export class DeviceApiError extends Error {
   }
 }
 
-const browserFetch: FetchLike = (url, init) => globalThis.fetch(url, init)
-
 /**
  * Normalise the device list.
  *
@@ -140,14 +139,10 @@ export function parseDevices(body: unknown): DeviceInfo[] {
 
 /** Turn a non-2xx into an error carrying the daemon's own sentence. */
 async function refuse(res: Response, fallback: string): Promise<DeviceApiError> {
-  let message = `${fallback} (${res.status})`
-  try {
-    const body = (await res.json()) as { error?: unknown }
-    if (typeof body?.error === 'string' && body.error !== '') message = body.error
-  } catch {
-    // `Protect` answers 401 in plain text; the status is all there is to say.
-  }
-  return new DeviceApiError(message, res.status)
+  return new DeviceApiError(
+    (await errorSentence(res)) ?? `${fallback} (${res.status})`,
+    res.status,
+  )
 }
 
 /** `GET /api/devices`. */

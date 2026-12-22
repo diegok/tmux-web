@@ -45,7 +45,9 @@
  * which is worse than a stale row.
  */
 
-import type { FetchLike, PaneNode, SessionNode, WindowNode } from '@/lib/useSnapshot'
+import { browserFetch, errorSentence } from '@/lib/http'
+import type { FetchLike } from '@/lib/http'
+import type { PaneNode, SessionNode, WindowNode } from '@/lib/useSnapshot'
 
 /** The three collections the daemon exposes. Pinned against its routes in the tests. */
 export const SESSIONS_URL = '/api/sessions'
@@ -215,8 +217,6 @@ export function describeAction(action: ManageAction): string {
 /** What the daemon said. `id` is the created object on a 201, null on a 204. */
 export type ManageResult = { ok: true; id: string | null } | { ok: false; message: string }
 
-const browserFetch: FetchLike = (url, init) => globalThis.fetch(url, init)
-
 /**
  * Send one action and report what happened. This never throws.
  *
@@ -261,13 +261,7 @@ export async function performManage(
  * same middleware: a second copy of this is a copy that drifts.
  */
 export async function refusal(res: Response): Promise<string> {
-  try {
-    const body = (await res.json()) as { error?: unknown }
-    if (typeof body?.error === 'string' && body.error !== '') return body.error
-  } catch {
-    /* not JSON; fall through to the status */
-  }
-  return `the daemon answered ${res.status}`
+  return (await errorSentence(res)) ?? `the daemon answered ${res.status}`
 }
 
 /** The id on a 201. A 204 carries no body, and neither does an unparseable one. */

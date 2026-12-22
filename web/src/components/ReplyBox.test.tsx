@@ -41,7 +41,8 @@ import {
   willBracket,
   writeReplyOpen,
 } from './ReplyBox'
-import type { ReplyOpenStore, ReplySink } from './ReplyBox'
+import type { ReplySink } from './ReplyBox'
+import type { StorageLike } from '@/lib/storage'
 
 /** The bytes of a string, as numbers, which is the only way to see a stray CR. */
 function codes(s: string): number[] {
@@ -547,7 +548,7 @@ describe('remembering the toggle', () => {
   /** A store that answers, and records what it was told. */
   function memory(seed: Record<string, string> = {}) {
     const map = new Map(Object.entries(seed))
-    const store: ReplyOpenStore = {
+    const store: StorageLike = {
       getItem: (k) => map.get(k) ?? null,
       setItem: (k, v) => void map.set(k, v),
     }
@@ -555,7 +556,7 @@ describe('remembering the toggle', () => {
   }
 
   /** A store that throws on both halves, as a browser blocking site data does. */
-  const hostile: ReplyOpenStore = {
+  const hostile: StorageLike = {
     getItem() {
       throw new Error('SecurityError: the operation is insecure')
     },

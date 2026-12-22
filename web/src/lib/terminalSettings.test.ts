@@ -31,10 +31,11 @@ import {
   wtermThemeFor,
   writeTerminalSettings,
 } from './terminalSettings'
-import type { SettingsStore, TerminalTheme } from './terminalSettings'
+import type { StorageLike } from './storage'
+import type { TerminalTheme } from './terminalSettings'
 
 /** A store that holds one string, so a write can be read back. */
-function memoryStore(seed: string | null = null): SettingsStore & { value: string | null } {
+function memoryStore(seed: string | null = null): StorageLike & { value: string | null } {
   return {
     value: seed,
     getItem(k: string) {

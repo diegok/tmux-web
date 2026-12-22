@@ -20,9 +20,10 @@ import {
   reportTerminalGrid,
   resetTerminalSettings,
 } from '@/lib/terminalSettings'
-import type { SettingsStore, TerminalGrid } from '@/lib/terminalSettings'
+import type { StorageLike } from '@/lib/storage'
+import type { TerminalGrid } from '@/lib/terminalSettings'
 
-function storeHolding(value: string): SettingsStore {
+function storeHolding(value: string): StorageLike {
   return { getItem: (k) => (k === TERMINAL_SETTINGS_KEY ? value : null), setItem: () => {} }
 }
 

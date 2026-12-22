@@ -50,7 +50,6 @@ import {
   dispatchReply,
   focusesOnOpen,
   readReplyOpen,
-  replyOpenStorage,
   replyToggleLabel,
   showReplyBox,
   writeReplyOpen,
@@ -68,6 +67,7 @@ import { installKeyboardInset } from '@/lib/keyboardInset'
 import { newSessionPrompt, runManage } from '@/lib/manage'
 import { reportScrollTarget, scrollTargetFor } from '@/lib/scrollGain'
 import type { ManageAction, MenuIntent } from '@/lib/manage'
+import { deviceStorage } from '@/lib/storage'
 import { useTabBadge } from '@/lib/tabBadge'
 import {
   attachTarget,
@@ -275,7 +275,7 @@ export default function App() {
    * render, for the same reason the remembered session is -- a value that
    * arrived later would arrive after the layout it decides.
    */
-  const [replyStore] = useState(replyOpenStorage)
+  const [replyStore] = useState(deviceStorage)
   const [replyOpen, setReplyOpen] = useState(() => readReplyOpen(replyStore))
   /**
    * Whether the box takes the keyboard when it mounts. A box that is open

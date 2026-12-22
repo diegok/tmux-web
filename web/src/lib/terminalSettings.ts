@@ -39,6 +39,9 @@
 
 import { useSyncExternalStore } from 'react'
 
+import { deviceStorage, readItem, writeItem } from './storage'
+import type { StorageLike } from './storage'
+
 /** Per device, because a phone and a 27" monitor do not want the same cell. */
 export const TERMINAL_SETTINGS_KEY = 'tmux-web:terminal'
 
@@ -90,25 +93,6 @@ export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   theme: 'system',
 }
 
-/** The two halves of `localStorage` this module uses, and nothing more. */
-export interface SettingsStore {
-  getItem(k: string): string | null
-  setItem(k: string, v: string): void
-}
-
-/**
- * Site data can be blocked outright (a private window, an embedded webview),
- * and then even *reaching* for `localStorage` throws. Same contract as
- * `readSeen` in `lib/useSnapshot.ts`.
- */
-function defaultStore(): SettingsStore | null {
-  try {
-    return globalThis.localStorage ?? null
-  } catch {
-    return null
-  }
-}
-
 function isSize(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= FONT_SIZE_MIN && v <= FONT_SIZE_MAX
 }
@@ -142,12 +126,8 @@ export function parseTerminalSettings(raw: string | null): TerminalSettings {
 }
 
 /** Load the settings. A store that refuses or throws reads as the defaults. */
-export function readTerminalSettings(store: SettingsStore | null = defaultStore()): TerminalSettings {
-  try {
-    return parseTerminalSettings(store?.getItem(TERMINAL_SETTINGS_KEY) ?? null)
-  } catch {
-    return DEFAULT_TERMINAL_SETTINGS
-  }
+export function readTerminalSettings(store: StorageLike | null = deviceStorage()): TerminalSettings {
+  return parseTerminalSettings(readItem(store, TERMINAL_SETTINGS_KEY))
 }
 
 /**
@@ -156,13 +136,9 @@ export function readTerminalSettings(store: SettingsStore | null = defaultStore(
  */
 export function writeTerminalSettings(
   s: TerminalSettings,
-  store: SettingsStore | null = defaultStore(),
+  store: StorageLike | null = deviceStorage(),
 ): void {
-  try {
-    store?.setItem(TERMINAL_SETTINGS_KEY, JSON.stringify(s))
-  } catch {
-    // Quota, or a browser that blocked site data. See defaultStore.
-  }
+  writeItem(store, TERMINAL_SETTINGS_KEY, JSON.stringify(s))
 }
 
 /** The pixel height of one row at `fontSize`. See the header for the ratio. */
@@ -191,7 +167,7 @@ export interface TerminalGrid {
 
 // --- the settings store -----------------------------------------------------
 
-let store: SettingsStore | null = defaultStore()
+let store: StorageLike | null = deviceStorage()
 let settings: TerminalSettings | null = null
 const settingsWatchers = new Set<() => void>()
 
@@ -234,7 +210,7 @@ export function applyTerminalSettings(patch: Partial<TerminalSettings>): void {
  * state. Passing `null` means "no storage at all"; omitting it means
  * `localStorage`.
  */
-export function resetTerminalSettings(s: SettingsStore | null = defaultStore()): void {
+export function resetTerminalSettings(s: StorageLike | null = deviceStorage()): void {
   store = s
   settings = null
   grid = null

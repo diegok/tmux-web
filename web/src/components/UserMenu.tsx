@@ -63,7 +63,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
-import type { FetchLike } from '@/lib/useSnapshot'
+import { browserFetch } from '@/lib/http'
+import type { FetchLike } from '@/lib/http'
 
 /** Where the footer's two lines come from. */
 export const IDENTITY_URL = '/api/user'
@@ -86,8 +87,6 @@ export interface Identity {
   device: string
   deviceId: string
 }
-
-const browserFetch: FetchLike = (url, init) => globalThis.fetch(url, init)
 
 export function parseIdentity(body: unknown): Identity {
   if (typeof body !== 'object' || body === null) {

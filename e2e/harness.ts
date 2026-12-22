@@ -82,6 +82,11 @@ export interface TmuxWeb {
    * be made to see -- see the note on `setOffline` in terminal.spec.ts.
    */
   restart(): Promise<void>
+  /**
+   * Freeze the daemon with its sockets open, or let it go on. To a browser it is
+   * a dead link: nothing arrives and nothing says so.
+   */
+  freeze(frozen: boolean): void
   /** Everything the daemon has written to stderr, for a failure message. */
   log(): string
 }
@@ -216,6 +221,10 @@ class Harness implements TmuxWeb {
     const timer = setTimeout(() => proc.kill('SIGKILL'), 5_000)
     await ended
     clearTimeout(timer)
+  }
+
+  freeze(frozen: boolean): void {
+    this.#daemon?.kill(frozen ? 'SIGSTOP' : 'SIGCONT')
   }
 
   async restart(): Promise<void> {

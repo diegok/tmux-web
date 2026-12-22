@@ -1664,7 +1664,7 @@ describe('wake', () => {
     expect(MockWebSocket.instances).toHaveLength(1)
   })
 
-  it('is idempotent on an OPEN stale socket: one probe frame and one armed timer', () => {
+  it('is idempotent on an OPEN stale socket: one probe frame and one deadline', () => {
     const { term, ws, before, timersBefore } = staleOpenSocket()
 
     // The pair this handler is explicitly written to tolerate: a bfcache
@@ -1680,8 +1680,9 @@ describe('wake', () => {
       { type: 'where' },
     ])
     // Against a baseline, so the count is about the probe rather than about
-    // whatever else the fixture left pending.
-    expect(vi.getTimerCount()).toBe(timersBefore + 1)
+    // whatever else the fixture left pending. Two: the deadline, and the wait
+    // before the user is told that the link is being checked.
+    expect(vi.getTimerCount()).toBe(timersBefore + 2)
 
     // ONE timer: let the answer land, then run the clock well past the timeout
     // and assert no orphan fired a reconnect.
@@ -1844,6 +1845,31 @@ describe('a link that dies while it is being watched', () => {
     vi.advanceTimersByTime(19_000)
     expect(MockWebSocket.instances).toHaveLength(1)
     term.stop()
+  })
+
+  it('says it is checking until the link answers, and only if it is late', () => {
+    const { ws, term } = watching()
+    vi.advanceTimersByTime(21_900)
+    expect(term.status.checking).toBe(false)
+    vi.advanceTimersByTime(200)
+    expect(term.status).toMatchObject({ phase: 'ready', checking: true })
+    serverData(ws, new Uint8Array([65]))
+    expect(term.status.checking).toBe(false)
+    // An answer inside the two seconds, which is every one on a live link.
+    vi.advanceTimersByTime(20_000)
+    serverControl(ws, { type: 'pane', pane: '%1' })
+    vi.advanceTimersByTime(4_000)
+    expect(term.status.checking).toBe(false)
+    term.stop()
+  })
+
+  it('stops saying so once it reconnects, or the page is hidden', () => {
+    const { term } = watching()
+    vi.advanceTimersByTime(56_000)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(term.status.checking).toBe(false)
+    term.stop()
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('asks nothing while output is flowing', () => {
@@ -2237,6 +2263,7 @@ describe('the pill', () => {
           retryDelayMs: 0,
           pane: null,
           inputDropped: false,
+          checking: false,
           ...status,
         }}
         session={session}
@@ -2257,6 +2284,13 @@ describe('the pill', () => {
   it('does not pulse a dot at a session that will not come back', () => {
     expect(pill({ phase: 'gone' })).not.toContain('animate-pulse')
     expect(pill({ phase: 'reconnecting', attempt: 2 })).toContain('animate-pulse')
+  })
+
+  it('says a live link is being checked, and offers nothing to press', () => {
+    const html = pill({ phase: 'ready', checking: true })
+    expect(html).toContain('checking the connection')
+    expect(html).not.toContain('<button')
+    expect(pill({ phase: 'ready' })).toBe('')
   })
 
   it('still says the other phases', () => {

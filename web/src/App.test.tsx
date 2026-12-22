@@ -19,7 +19,7 @@ import type { TerminalPhase, TerminalStatus } from '@/components/Terminal'
 
 /** A terminal status, defaulting to a live socket that reports no pane. */
 function status(over: Partial<TerminalStatus> = {}): TerminalStatus {
-  return { phase: 'ready', attempt: 0, retryDelayMs: 0, pane: null, inputDropped: false, ...over }
+  return { phase: 'ready', attempt: 0, retryDelayMs: 0, pane: null, inputDropped: false, checking: false, ...over }
 }
 
 describe('pendingStep', () => {

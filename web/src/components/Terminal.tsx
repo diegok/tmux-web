@@ -231,6 +231,14 @@ const WATCH_ASK_TICKS = 3
 const WATCH_LIMIT_TICKS = 6
 
 /**
+ * How long a question about the link may go unanswered before the user is told.
+ *
+ * Far short of a verdict, because it costs nothing to be wrong: a pill that goes
+ * away by itself. Long enough that a merely slow answer never shows it.
+ */
+export const CHECKING_AFTER_MS = 2_000
+
+/**
  * How long a socket may sit in CONNECTING before a wake gives up on it.
  *
  * A GUESS, like the two above. This case is not established to be permanent: a
@@ -559,6 +567,8 @@ export interface TerminalStatus {
    * to a queue is silence, and silence in a terminal reads as a hung agent.
    */
   inputDropped: boolean
+  /** The link was asked whether it is alive and is late to answer. */
+  checking: boolean
 }
 
 /** The slice of `sessionStorage` this component uses. */
@@ -766,6 +776,9 @@ export class TerminalSession {
    * socket the backoff went on to open.
    */
   #wakeProbe: ReturnType<typeof setTimeout> | null = null
+  /** Until the pill says so, and then whether it does. See CHECKING_AFTER_MS. */
+  #checkingTimer: ReturnType<typeof setTimeout> | null = null
+  #checking = false
   /** The foreground watch: running while this socket is ready and visible. */
   #watchTimer: ReturnType<typeof setInterval> | null = null
   /** Ticks since the watch first asked and nothing arrived; 0 for not asking. */
@@ -804,6 +817,7 @@ export class TerminalSession {
       retryDelayMs: this.#retryDelayMs,
       pane: this.#pane,
       inputDropped: this.#inputDropped,
+      checking: this.#checking,
     }
   }
 
@@ -1143,10 +1157,31 @@ export class TerminalSession {
     // Not adopted when the watch has a question out: the first reply would be to
     // that one, from before the select above.
     this.#awaitingWhere = this.#transport.where() && !this.#watchAsked
+    this.#expectAnswer()
     this.#wakeProbe = setTimeout(() => {
       this.#wakeProbe = null
       this.#discard()
     }, PROBE_TIMEOUT_MS)
+  }
+
+  /** The link has been asked if it is alive: say so if it takes its time. */
+  #expectAnswer(): void {
+    if (this.#checking || this.#checkingTimer !== null) return
+    this.#checkingTimer = setTimeout(() => {
+      this.#checkingTimer = null
+      this.#checking = true
+      this.#emit()
+    }, CHECKING_AFTER_MS)
+  }
+
+  /** It answered, or there is no longer a link to ask about. */
+  #doneChecking(): void {
+    if (this.#checkingTimer !== null) clearTimeout(this.#checkingTimer)
+    this.#checkingTimer = null
+    if (!this.#checking) return
+    this.#checking = false
+    // A socket that is going away has a status of its own on the way.
+    if (this.#phase === 'ready' && !this.#stopped) this.#emit()
   }
 
   /**
@@ -1163,6 +1198,7 @@ export class TerminalSession {
     if (this.#watchTimer !== null) clearInterval(this.#watchTimer)
     this.#watchTimer = null
     this.#unansweredTicks = 0
+    this.#doneChecking()
   }
 
   /**
@@ -1188,6 +1224,7 @@ export class TerminalSession {
       return
     }
     if (this.#unansweredTicks % WATCH_ASK_TICKS === 0 && transport.where()) this.#watchAsked = true
+    this.#expectAnswer()
     this.#unansweredTicks++
   }
 
@@ -1195,6 +1232,7 @@ export class TerminalSession {
   #frameArrived(): void {
     this.#heard = true
     this.#unansweredTicks = 0
+    this.#doneChecking()
     if (this.#wakeProbe === null) return
     clearTimeout(this.#wakeProbe)
     this.#wakeProbe = null
@@ -1659,6 +1697,7 @@ const INITIAL_STATUS: TerminalStatus = {
   retryDelayMs: 0,
   pane: null,
   inputDropped: false,
+  checking: false,
 }
 
 /**
@@ -2049,8 +2088,8 @@ export function ConnectionPill({
   session: string
   onRetry: () => void
 }) {
-  const { phase, attempt, inputDropped } = status
-  if (phase === 'closed' || (phase === 'ready' && !inputDropped)) return null
+  const { phase, attempt, inputDropped, checking } = status
+  if (phase === 'closed' || (phase === 'ready' && !inputDropped && !checking)) return null
 
   let text: string
   let action: string | null = null
@@ -2077,7 +2116,10 @@ export function ConnectionPill({
       action = 'Try again'
       break
     default:
-      text = 'Connection is failing — some keystrokes were dropped'
+      // Not "lost": it may well answer, and what was typed may have arrived.
+      text = inputDropped
+        ? 'Connection is failing — some keystrokes were dropped'
+        : 'No answer — checking the connection…'
       break
   }
 

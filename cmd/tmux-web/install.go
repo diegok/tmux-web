@@ -38,9 +38,9 @@ import (
 //     ours-but-older is overwritten with a word about it, and anything else is
 //     refused by name. The last case is what the header exists for.
 //  2. CLAUDE'S settings.json IS A FILE THE USER OWNS. It is merged into, never
-//     rewritten: invalid JSON is refused rather than "fixed", only entries whose
+//     rewritten: invalid JSON is refused rather than "fixed", only hooks whose
 //     command is recognisably ours are added or removed, and a merge that would
-//     change nothing does not write at all.
+//     change nothing does not write at all. If it is a symlink the link stays.
 //  3. NOTHING IS WRITTEN BEFORE THE PATHS ARE PRINTED AND THE USER HAS SAID
 //     YES. Every check that can refuse runs in the planning phase, so a refusal
 //     leaves the project exactly as it was.
@@ -556,8 +556,11 @@ type plannedFile struct {
 // plannedSettings is the merge into a file the user owns.
 type plannedSettings struct {
 	path    string
-	content []byte // nil when the merge changes nothing
+	target  string      // the file path leads to; path itself unless that is a symlink
+	mode    fs.FileMode // what target already has
+	content []byte      // nil when the merge changes nothing
 	note    string
+	replan  func() (*plannedSettings, error) // the same merge, into the file as it is now
 }
 
 func planInstall(agent string, spec agentSpec, where scope, remove bool) (*installPlan, error) {
@@ -698,7 +701,17 @@ func globalInstall(spec agentSpec) string {
 
 // planSettings works out the merge into claude's settings.json.
 func planSettings(path, script string, remove bool) (*plannedSettings, error) {
-	original, err := os.ReadFile(path)
+	target, err := followLinks(path)
+	if err != nil {
+		return nil, err
+	}
+	// 0644 for a new file: it holds nothing but our hooks. One that exists
+	// keeps its own mode, because it may hold keys under "env".
+	mode := fs.FileMode(0o644)
+	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
+	}
+	original, err := os.ReadFile(target)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -713,7 +726,41 @@ func planSettings(path, script string, remove bool) (*plannedSettings, error) {
 	if remove {
 		note = "removing our hooks"
 	}
-	return &plannedSettings{path: path, content: updated, note: note}, nil
+	if target != path {
+		note += "; the file written is " + target
+	}
+	return &plannedSettings{
+		path: path, target: target, mode: mode, content: updated, note: note,
+		replan: func() (*plannedSettings, error) { return planSettings(path, script, remove) },
+	}, nil
+}
+
+// followLinks is the file a path leads to: the path itself, or the end of a
+// chain of symlinks. The end need not exist, which is why this is not
+// filepath.EvalSymlinks, but the directory it would be in must: a dotfiles
+// directory that is not mounted is not ours to make up.
+func followLinks(path string) (string, error) {
+	const maxLinks = 40 // Linux's own limit
+	at := path
+	for range maxLinks {
+		link, err := os.Readlink(at)
+		if err != nil {
+			// Not a link, or not there. Anything worse than that is met again,
+			// and reported, by whoever opens it.
+			return at, nil
+		}
+		if !filepath.IsAbs(link) {
+			// Not filepath.Join, which would resolve ".." in the text rather
+			// than from the directory the link is really in.
+			link = filepath.Dir(at) + string(filepath.Separator) + link
+		}
+		dir, name := filepath.Split(link)
+		if dir, err = filepath.EvalSymlinks(dir); err != nil {
+			return "", fmt.Errorf("%s is a symlink to %s, whose directory cannot be reached: %w", path, link, err)
+		}
+		at = filepath.Join(dir, name)
+	}
+	return "", fmt.Errorf("%s is a symlink that leads through more than %d others", path, maxLinks)
 }
 
 func (p *installPlan) empty() bool {
@@ -752,6 +799,17 @@ func (p *installPlan) describe(stdout, stderr io.Writer) {
 
 // apply does what describe printed, and nothing else.
 func (p *installPlan) apply(stderr io.Writer) error {
+	// The confirmation can stand for minutes, and the user or claude may have
+	// edited the settings meanwhile. Merged again first of all, so that a file
+	// which no longer parses still refuses before anything is written.
+	settings := p.settings
+	if settings != nil && settings.content != nil {
+		fresh, err := settings.replan()
+		if err != nil {
+			return err
+		}
+		settings = fresh
+	}
 	for _, f := range p.files {
 		if f.content == nil {
 			if err := os.Remove(f.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -765,8 +823,8 @@ func (p *installPlan) apply(stderr io.Writer) error {
 		}
 		fmt.Fprintf(stderr, "wrote %s\n", f.path)
 	}
-	if s := p.settings; s != nil && s.content != nil {
-		if err := writeFileAtomically(s.path, s.content, 0o644); err != nil {
+	if s := settings; s != nil && s.content != nil {
+		if err := writeFileAtomically(s.target, s.content, s.mode); err != nil {
 			return err
 		}
 		fmt.Fprintf(stderr, "merged %s\n", s.path)
@@ -776,7 +834,8 @@ func (p *installPlan) apply(stderr io.Writer) error {
 
 // writeFileAtomically writes through a temporary file in the same directory, so
 // that an interrupted run cannot leave a truncated settings.json -- which is
-// the user's file, and the one thing here that cannot be regenerated.
+// the user's file, and the one thing here that cannot be regenerated. A rename
+// replaces a symlink rather than following it; see followLinks.
 func writeFileAtomically(path string, content []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -791,16 +850,23 @@ func writeFileAtomically(path string, content []byte, mode fs.FileMode) error {
 		tmp.Close()
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
-	}
 	// The mode is set on the temporary file and carried over by the rename.
 	// CreateTemp makes it 0600, and for claude-report.sh that would be a hook
 	// that exits 126 -- which, because every hook is registered "async": true,
 	// Claude ignores. A non-executable wrapper is not an error message
 	// anywhere; it is a pane that silently stops being reported on.
-	if err := os.Chmod(tmp.Name(), mode); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
 		return fmt.Errorf("setting the mode of %s: %w", path, err)
+	}
+	// Synced before the rename, so a crash cannot leave the name on contents
+	// that never reached the disk.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
@@ -1021,9 +1087,9 @@ func resolveBinary() string {
 // mergeClaudeHooks adds or removes our hook entries in the user's settings.
 //
 // Everything it does not understand is carried across as json.RawMessage: every
-// top-level key but "hooks", every hook event but the four we register, and
-// every entry in those four that is not ours. Those bytes come back out exactly
-// as they went in. What is NOT preserved is key order and whitespace, because
+// top-level key but "hooks", and every hook that is not ours with every other
+// key of the entry it sits in. Those values come back out exactly as they went
+// in. What is NOT preserved is key order and whitespace, because
 // encoding/json has no way to preserve them -- promising the file back
 // byte-for-byte means writing a format-preserving JSON editor, which is not
 // scoped here. What bounds the damage instead is this function's own rules,
@@ -1036,6 +1102,9 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 				"rewrite it or try to fix it: %w", err)
 		}
 	}
+	if top == nil { // a file that says `null`
+		top = map[string]json.RawMessage{}
+	}
 
 	hooks := map[string]json.RawMessage{}
 	if raw, ok := top["hooks"]; ok {
@@ -1043,6 +1112,9 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 			return nil, false, fmt.Errorf(`"hooks" is not an object of event names, which is the only shape `+
 				`this command knows how to merge into: %w`, err)
 		}
+	}
+	if hooks == nil { // "hooks": null
+		hooks = map[string]json.RawMessage{}
 	}
 
 	desired, err := desiredClaudeEntries(script)
@@ -1069,22 +1141,22 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 		eventChanged := false
 		kept := make([]json.RawMessage, 0, len(entries))
 		for _, entry := range entries {
-			if !isOurEntry(entry) {
-				kept = append(kept, entry)
-				continue
+			// Only the first of ours in an event is wanted. nil removes: an
+			// event this version no longer registers, a second copy, or
+			// --remove.
+			var want json.RawMessage
+			if !remove && !placed[event] {
+				want = desired[event].hook
 			}
-			want, wanted := desired[event]
-			if remove || !wanted || placed[event] {
-				// Removing, or an entry of ours for an event this version no
-				// longer registers, or a second copy of ours in one list.
-				eventChanged = true
-				continue
+			merged, found, changed, err := mergeEntry(entry, want)
+			if err != nil {
+				return nil, false, err
 			}
-			placed[event] = true
-			if !sameJSON(entry, want) {
-				eventChanged = true
+			placed[event] = placed[event] || found && want != nil
+			eventChanged = eventChanged || changed
+			if merged != nil {
+				kept = append(kept, merged)
 			}
-			kept = append(kept, want)
 		}
 		if !eventChanged {
 			continue
@@ -1094,7 +1166,7 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 			delete(hooks, event)
 			continue
 		}
-		merged, err := json.Marshal(kept)
+		merged, err := marshalAsWritten(kept)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1112,7 +1184,7 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 					return nil, false, fmt.Errorf("hooks.%s is not a list of hook entries: %w", event, err)
 				}
 			}
-			merged, err := json.Marshal(append(entries, desired[event]))
+			merged, err := marshalAsWritten(append(entries, desired[event].entry))
 			if err != nil {
 				return nil, false, err
 			}
@@ -1127,25 +1199,82 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 	if len(hooks) == 0 {
 		delete(top, "hooks")
 	} else {
-		merged, err := json.Marshal(hooks)
+		merged, err := marshalAsWritten(hooks)
 		if err != nil {
 			return nil, false, err
 		}
 		top["hooks"] = merged
 	}
 
+	merged, err := marshalAsWritten(top)
+	if err != nil {
+		return nil, false, err
+	}
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	// The user's own strings go back unescaped: Go's default would turn a `<`
-	// or an `&` inside one of THEIR values into \u003c, which is a change to
-	// their file that this command has no business making.
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(top); err != nil {
+	if err := json.Indent(&buf, merged, "", "  "); err != nil {
 		return nil, false, err
 	}
 	return buf.Bytes(), true, nil
 }
+
+// marshalAsWritten is json.Marshal without its HTML escaping, which reaches
+// inside a RawMessage too: the user's own `a && b` would go back as
+// `a \u0026\u0026 b`. Every encoding on the way to the file has to be this one.
+// The trailing newline is the encoder's.
+func marshalAsWritten(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// mergeEntry replaces our hook inside one matcher entry with `want`, or removes
+// it when want is nil, and leaves everything else in the entry alone.
+//
+// PER HOOK, because an entry can be shared: the user may have added a hook of
+// his to the one we wrote, or moved ours into one of his. The entry goes (a nil
+// result) only when taking ours out leaves it with no hooks. found says whether
+// there was one of ours. Anything that does not parse as an entry is somebody
+// else's.
+func mergeEntry(entry, want json.RawMessage) (merged json.RawMessage, found, changed bool, err error) {
+	var fields map[string]json.RawMessage
+	var hooks []json.RawMessage
+	if json.Unmarshal(entry, &fields) != nil || json.Unmarshal(fields["hooks"], &hooks) != nil {
+		return entry, false, false, nil
+	}
+	kept := make([]json.RawMessage, 0, len(hooks))
+	for _, hook := range hooks {
+		if !isOurHook(hook) {
+			kept = append(kept, hook)
+			continue
+		}
+		if want == nil || found {
+			found, changed = true, true
+			continue
+		}
+		found = true
+		changed = changed || !sameJSON(hook, want)
+		kept = append(kept, want)
+	}
+	if !changed {
+		return entry, found, false, nil
+	}
+	if len(kept) == 0 {
+		return nil, found, true, nil
+	}
+	if fields["hooks"], err = marshalAsWritten(kept); err != nil {
+		return nil, false, false, err
+	}
+	merged, err = marshalAsWritten(fields)
+	return merged, found, true, err
+}
+
+// claudeEntry is what we want for one event: the whole matcher entry, for an
+// event that has none of ours, and the one hook in it, for an entry that does.
+type claudeEntry struct{ entry, hook json.RawMessage }
 
 // desiredClaudeEntries is the block Task 19 generates, taken apart into one
 // matcher entry per event.
@@ -1155,20 +1284,26 @@ func mergeClaudeHooks(original []byte, script string, remove bool) ([]byte, bool
 // absence of `asyncRewake`, and the closed set of four events are that
 // package's decisions, tested there, and a second declaration of the same shape
 // in this file would be a second thing to keep in step.
-func desiredClaudeEntries(script string) (map[string]json.RawMessage, error) {
+func desiredClaudeEntries(script string) (map[string]claudeEntry, error) {
 	var block struct {
 		Hooks map[string][]json.RawMessage `json:"hooks"`
 	}
 	if err := json.Unmarshal(integrations.ClaudeHookBlock(script), &block); err != nil {
 		return nil, fmt.Errorf("the generated hook block is not the JSON this command expects: %w", err)
 	}
-	out := make(map[string]json.RawMessage, len(block.Hooks))
+	out := make(map[string]claudeEntry, len(block.Hooks))
 	for _, event := range integrations.ClaudeHookEvents {
 		entries, ok := block.Hooks[event]
 		if !ok || len(entries) != 1 {
 			return nil, fmt.Errorf("the generated hook block has %d entries for %s, want one", len(entries), event)
 		}
-		out[event] = entries[0]
+		var matcher struct {
+			Hooks []json.RawMessage `json:"hooks"`
+		}
+		if err := json.Unmarshal(entries[0], &matcher); err != nil || len(matcher.Hooks) != 1 {
+			return nil, fmt.Errorf("the generated entry for %s has %d hooks, want one (%v)", event, len(matcher.Hooks), err)
+		}
+		out[event] = claudeEntry{entry: entries[0], hook: matcher.Hooks[0]}
 	}
 	if len(block.Hooks) != len(out) {
 		return nil, fmt.Errorf("the generated hook block registers %d events, and integrations.ClaudeHookEvents names %d",
@@ -1192,26 +1327,16 @@ func sameJSON(a, b json.RawMessage) bool {
 	return bytes.Equal(x.Bytes(), y.Bytes())
 }
 
-// isOurEntry decides whether one matcher entry in settings.json was written by
-// this command.
+// isOurHook decides whether one hook in settings.json was written by this
+// command.
 //
-// BY THE COMMAND, not by the event name. A user's own PreToolUse entry lives in
-// the same list as ours, and an uninstall that emptied the list would take
-// theirs with it. Anything that does not parse as a hook entry is somebody
-// else's by definition and is left alone.
-func isOurEntry(entry json.RawMessage) bool {
-	var matcher struct {
-		Hooks []struct {
-			Command string `json:"command"`
-		} `json:"hooks"`
+// BY THE COMMAND, not by the event name. A user's own PreToolUse hook lives in
+// the same list as ours, and an uninstall that emptied the list would take his
+// with it. Anything that does not parse as a hook is somebody else's by
+// definition and is left alone.
+func isOurHook(hook json.RawMessage) bool {
+	var h struct {
+		Command string `json:"command"`
 	}
-	if err := json.Unmarshal(entry, &matcher); err != nil {
-		return false
-	}
-	for _, h := range matcher.Hooks {
-		if strings.Contains(h.Command, claudeScriptName) {
-			return true
-		}
-	}
-	return false
+	return json.Unmarshal(hook, &h) == nil && strings.Contains(h.Command, claudeScriptName)
 }

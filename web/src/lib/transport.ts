@@ -186,6 +186,7 @@ interface JournalEntry {
   typed: boolean
   /** The tab moved to another pane while this was outstanding. */
   moved: boolean
+  sentAt: number
 }
 
 /** Where a Transport is in its one and only life. */
@@ -341,6 +342,15 @@ export class Transport {
   }
 
   /**
+   * When the oldest input was sent that nothing at all has arrived after, or
+   * null. Stricter than "unacknowledged": any later frame proves the peer was
+   * there, and a cumulative ack may be dropped with no harm done.
+   */
+  get waitingSince(): number | null {
+    return this.#journal.find((entry) => entry.sentAt >= this.#lastRecvAt)?.sentAt ?? null
+  }
+
+  /**
    * The tab is moving to another pane. Whatever is outstanding was typed at the
    * one it is leaving, and stays marked until it is confirmed.
    */
@@ -469,7 +479,7 @@ export class Transport {
 
   /** Record input written to the socket, dropping the oldest if over the cap. */
   #journalSent(bytes: Uint8Array, typed: boolean): void {
-    this.#journal.push({ start: this.#sentBytes, bytes, typed, moved: false })
+    this.#journal.push({ start: this.#sentBytes, bytes, typed, moved: false, sentAt: this.#now() })
     this.#sentBytes += bytes.length
     this.#journalBytes += bytes.length
     while (this.#journalBytes > UNACKED_LIMIT_BYTES) {

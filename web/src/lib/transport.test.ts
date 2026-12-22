@@ -794,6 +794,27 @@ describe('the bytes the server has not confirmed', () => {
     ack(ws, 4)
     expect(transport.unackedMoved).toBe(false)
   })
+
+  it('says since when input has waited with nothing arriving after it', () => {
+    let now = 1000
+    const { transport, ws } = makeTransport({ now: () => now })
+    ws.open()
+    expect(transport.waitingSince).toBeNull()
+    now = 2000
+    transport.send('a')
+    now = 3000
+    transport.send('b')
+    expect(transport.waitingSince).toBe(2000)
+    // Any frame proves the peer was there after "a" and "b" were sent.
+    now = 4000
+    ws.receive(frame(FRAME_DATA, 'x'))
+    expect(transport.waitingSince).toBeNull()
+    now = 5000
+    transport.send('c')
+    expect(transport.waitingSince).toBe(5000)
+    ack(ws, 3)
+    expect(transport.waitingSince).toBeNull()
+  })
 })
 
 // --- lifecycle the caller drives reconnection from --------------------------

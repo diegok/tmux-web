@@ -201,7 +201,7 @@ test('the terminal follows the interface until it is told not to', async ({ page
     .toBe(light)
 
   // Still following, with no reload: the interface's own theme is resolved on
-  // every render and the wterm theme prop is reactive.
+  // every render and the terminal's theme class follows it.
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect
     .poll(() => background(page), { message: 'the terminal did not follow the interface into dark' })

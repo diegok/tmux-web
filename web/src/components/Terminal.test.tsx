@@ -1415,7 +1415,9 @@ describe('reconnect', () => {
     // be this tab's.
     first.emitClose(1006)
     expect(term.status.phase).toBe('ready')
-    vi.advanceTimersByTime(60_000)
+    // Past any backoff, and short of the watch, which would rightly replace a
+    // socket that never says anything.
+    vi.advanceTimersByTime(BACKOFF_MAX_MS)
     expect(MockWebSocket.instances).toHaveLength(2)
   })
 
@@ -1782,6 +1784,140 @@ describe('wake', () => {
     MockWebSocket.reset()
     gone.term.wake()
     expect(MockWebSocket.instances).toHaveLength(0)
+  })
+})
+
+// The same frozen socket as above, met by somebody who never looked away: no
+// visibilitychange is coming. Durations are literals here too.
+describe('a link that dies while it is being watched', () => {
+  const wheres = (ws: MockWebSocket) => types(ws).filter((t) => t === 'where').length
+
+  function watching() {
+    vi.useFakeTimers()
+    const made = makeSession()
+    made.term.start()
+    const ws = MockWebSocket.last
+    ws.open()
+    serverControl(ws, { type: 'pane', pane: '%1' })
+    return { ...made, ws }
+  }
+
+  it('replaces an idle socket that stops answering, and not before 50s', () => {
+    const { ws, term } = watching()
+    vi.advanceTimersByTime(19_000)
+    expect(wheres(ws)).toBe(1)
+    vi.advanceTimersByTime(30_000)
+    expect(wheres(ws)).toBe(3)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    vi.advanceTimersByTime(6_000)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(ws.closedWith?.code).toBe(4001)
+    term.stop()
+  })
+
+  it('asks sooner when input has gone unanswered, and gives that text back safely', () => {
+    const { ws, term } = watching()
+    vi.advanceTimersByTime(1_000)
+    term.write('hola')
+    vi.advanceTimersByTime(4_500)
+    expect(wheres(ws)).toBe(1)
+    vi.advanceTimersByTime(5_000)
+    expect(wheres(ws)).toBe(2)
+    vi.advanceTimersByTime(30_000)
+    const second = MockWebSocket.last
+    expect(second).not.toBe(ws)
+    second.open()
+    serverControl(second, { type: 'pane', pane: '%1' })
+    expect(data(second).map((f) => f.text)).toEqual(['hola'])
+    term.stop()
+  })
+
+  it.each([
+    ['output', (ws: MockWebSocket) => serverData(ws, new Uint8Array([65]))],
+    ['an answer', (ws: MockWebSocket) => serverControl(ws, { type: 'pane', pane: '%1' })],
+  ])('keeps a slow link that comes back with %s after 28s', (_, speak) => {
+    const { ws, term } = watching()
+    vi.advanceTimersByTime(20_000)
+    expect(wheres(ws)).toBe(2)
+    vi.advanceTimersByTime(28_000)
+    speak(ws)
+    vi.advanceTimersByTime(19_000)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    term.stop()
+  })
+
+  it('asks nothing while output is flowing', () => {
+    const { ws, term } = watching()
+    for (let i = 0; i < 20; i++) {
+      vi.advanceTimersByTime(10_000)
+      serverData(ws, new Uint8Array([65]))
+    }
+    expect(wheres(ws)).toBe(1)
+    term.stop()
+  })
+
+  it('neither selects a pane nor adopts the one it is told', () => {
+    const { ws, term } = watching()
+    term.select('%2')
+    const selects = types(ws).filter((t) => t === 'select').length
+    vi.advanceTimersByTime(20_000)
+    expect(wheres(ws)).toBe(2)
+    serverControl(ws, { type: 'pane', pane: '%9' })
+    expect(term.status.pane).toBe('%2')
+    expect(types(ws).filter((t) => t === 'select')).toHaveLength(selects)
+    term.stop()
+  })
+
+  // Its late answer predates the select a wake sends, so it says where the tab
+  // was, not where it is.
+  it('leaves nothing for a later wake to adopt by mistake', () => {
+    const { ws, term } = watching()
+    vi.advanceTimersByTime(46_000)
+    term.wake()
+    serverControl(ws, { type: 'pane', pane: '%9' })
+    expect(term.status.pane).toBe('%1')
+    term.stop()
+  })
+
+  // The daemon sends nothing at all when its tmux command fails. A socket that
+  // painted but never answered is that, not a dead link; reconnecting on it
+  // would go round for ever.
+  it('does not reconnect because `where` cannot be answered', () => {
+    vi.useFakeTimers()
+    const { term } = makeSession()
+    term.start()
+    const ws = MockWebSocket.last
+    ws.open()
+    serverData(ws, new Uint8Array([65]))
+    vi.advanceTimersByTime(300_000)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    expect(wheres(ws)).toBe(1)
+    // Input is acknowledged whatever tmux says, so that silence still counts.
+    term.write('hola')
+    vi.advanceTimersByTime(45_000)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    term.stop()
+  })
+
+  it('gives up on a socket that opened and never said a word', () => {
+    vi.useFakeTimers()
+    const { term } = makeSession()
+    term.start()
+    MockWebSocket.last.open()
+    vi.advanceTimersByTime(56_000)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    term.stop()
+  })
+
+  it('leaves no timer behind on stop, or between sockets', () => {
+    const { term } = watching()
+    term.stop()
+    expect(vi.getTimerCount()).toBe(0)
+    const next = watching()
+    next.ws.emitClose(1006)
+    // The backoff, and nothing else.
+    expect(vi.getTimerCount()).toBe(1)
+    next.term.stop()
   })
 })
 

@@ -61,7 +61,14 @@
 
 import { Terminal as WTermView, useTerminal } from '@wterm/react'
 import { useTheme } from 'next-themes'
-import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import type { CSSProperties, Ref } from 'react'
 import { toast } from 'sonner'
 
@@ -190,6 +197,38 @@ export const LIVENESS_SLACK_MS = 45_000
  * pane re-selected. Annoying, not destructive.
  */
 export const PROBE_TIMEOUT_MS = 5_000
+
+/**
+ * How often a visible, ready tab looks at its own clock to see whether the link
+ * has gone quiet. Looking sends nothing.
+ */
+export const WATCH_TICK_MS = 5_000
+
+/**
+ * Silence that makes a watched link worth a `where`: the server's own ping
+ * interval. An idle pane therefore costs one tmux fork per 20s while somebody
+ * is looking at it, and a busy one costs none.
+ */
+export const WATCH_QUIET_MS = 20_000
+
+/**
+ * The same, with input outstanding. An ack is due within a round trip, so 5s
+ * with nothing at all is already odd; what follows is a question, not a verdict.
+ */
+export const WATCH_INPUT_MS = 5_000
+
+/**
+ * Ticks between one `where` and the next, and ticks without a single frame
+ * before the link is called dead: 15s and 30s.
+ *
+ * Generous because a wrong verdict costs a reattach, a repaint and whatever was
+ * unacknowledged, on the links that can least afford it: one that recovered was
+ * measured silent for 13s. Asked twice because one `where` can fail in tmux and
+ * is then never answered. Counted in ticks that ran rather than by the clock,
+ * so a laptop that slept with the page showing does not wake up past the limit.
+ */
+const WATCH_ASK_TICKS = 3
+const WATCH_LIMIT_TICKS = 6
 
 /**
  * How long a socket may sit in CONNECTING before a wake gives up on it.
@@ -727,6 +766,15 @@ export class TerminalSession {
    * socket the backoff went on to open.
    */
   #wakeProbe: ReturnType<typeof setTimeout> | null = null
+  /** The foreground watch: running while this socket is ready and visible. */
+  #watchTimer: ReturnType<typeof setInterval> | null = null
+  /** Ticks since the watch first asked and nothing arrived; 0 for not asking. */
+  #unansweredTicks = 0
+  /** The watch's last `where` has had no reply on this socket. See `wake`. */
+  #watchAsked = false
+  /** Whether this socket has delivered anything, and whether a `where` reply. */
+  #heard = false
+  #whereAnswered = false
   #stopped = false
 
   readonly #probe: () => Promise<SessionPresence>
@@ -768,7 +816,10 @@ export class TerminalSession {
   readonly #onVisible = () => {
     // The event fires on hide as well as on show, and probing a tab that is
     // going away is two forks nobody will see the result of.
-    if (globalThis.document?.visibilityState === 'hidden') return
+    if (globalThis.document?.visibilityState === 'hidden') {
+      this.#stopWatch()
+      return
+    }
     this.wake()
   }
   readonly #onPageShow = () => this.wake()
@@ -1050,11 +1101,10 @@ export class TerminalSession {
       return
     }
 
-    // (b) The socket says it is open. It may be lying, and nothing else in this
-    // app will ever find out: no close event fired, so `#closed` never ran, so
-    // there is no backoff timer, so there is nothing pending that could
-    // discover it. This is "I opened my phone and the terminal was frozen and
-    // stayed frozen".
+    // (b) The socket says it is open. It may be lying, and no close event
+    // fired to say so. The watch would find out in time, but it starts counting
+    // now and is slow on purpose, and somebody has just picked the phone up.
+    // This is "I opened my phone and the terminal was frozen and stayed frozen".
     //
     // Gated on `open` explicitly, and not on "not connecting". `state` returns
     // 'closed' for a socket the CALLER closed -- ahead of any readyState test
@@ -1062,6 +1112,7 @@ export class TerminalSession {
     // sends frames into a socket that is going away and then arms a timer that
     // would discard whatever replaced it.
     if (this.#transport.state !== 'open') return
+    this.#startWatch()
     // Single-flight, the same shape as `#checkGone()`'s `#probing`: a bfcache
     // restore can fire `pageshow` and `visibilitychange` both, and two probes
     // means two timers, of which the second is an orphan that outlives its
@@ -1089,15 +1140,61 @@ export class TerminalSession {
     // the `lastRecvAt` gate above is what keeps them off the common case of a
     // tab hidden for a moment.
     if (this.#pane) this.#transport.select(this.#pane)
-    this.#awaitingWhere = this.#transport.where()
+    // Not adopted when the watch has a question out: the first reply would be to
+    // that one, from before the select above.
+    this.#awaitingWhere = this.#transport.where() && !this.#watchAsked
     this.#wakeProbe = setTimeout(() => {
       this.#wakeProbe = null
       this.#discard()
     }, PROBE_TIMEOUT_MS)
   }
 
-  /** Any inbound frame answers the probe: the question was "is anyone there". */
+  /**
+   * Watch a link somebody is looking at. `wake` needs a page that went away and
+   * came back; without this, one that dies under a page that never did stays on
+   * screen, looking live, until the user types or TCP gives up.
+   */
+  #startWatch(): void {
+    if (this.#watchTimer !== null || globalThis.document?.visibilityState === 'hidden') return
+    this.#watchTimer = setInterval(() => this.#watch(), WATCH_TICK_MS)
+  }
+
+  #stopWatch(): void {
+    if (this.#watchTimer !== null) clearInterval(this.#watchTimer)
+    this.#watchTimer = null
+    this.#unansweredTicks = 0
+  }
+
+  /**
+   * One tick. It only ever asks `where`: no select, so nobody's active pane
+   * moves, and `#awaitingWhere` is left alone, so the reply is evidence of life
+   * and not a pane to adopt.
+   */
+  #watch(): void {
+    const transport = this.#transport
+    if (!transport || this.#wakeProbe !== null) return
+    if (this.#unansweredTicks === 0) {
+      const now = this.#now()
+      const waiting = transport.waitingSince
+      const inputDue = waiting !== null && now - waiting >= WATCH_INPUT_MS
+      // A socket that has talked but never answered a `where` belongs to a
+      // daemon whose tmux command fails, and that would be a reconnect every
+      // minute for ever. Input still counts there: its ack asks tmux nothing.
+      const answerable = this.#whereAnswered || !this.#heard
+      const quiet = answerable && now - transport.lastRecvAt >= WATCH_QUIET_MS
+      if (!inputDue && !quiet) return
+    } else if (this.#unansweredTicks >= WATCH_LIMIT_TICKS) {
+      this.#discard()
+      return
+    }
+    if (this.#unansweredTicks % WATCH_ASK_TICKS === 0 && transport.where()) this.#watchAsked = true
+    this.#unansweredTicks++
+  }
+
+  /** Any inbound frame answers either probe: the question was "is anyone there". */
   #frameArrived(): void {
+    this.#heard = true
+    this.#unansweredTicks = 0
     if (this.#wakeProbe === null) return
     clearTimeout(this.#wakeProbe)
     this.#wakeProbe = null
@@ -1178,6 +1275,9 @@ export class TerminalSession {
     this.#inputDropped = false
     this.#typedSinceOpen = false
     this.#openEpoch++
+    this.#heard = false
+    this.#whereAnswered = false
+    this.#watchAsked = false
 
     // The server attaches at 80x24 until told otherwise, so a reconnect that
     // skipped this would redraw the pane at the wrong size.
@@ -1203,6 +1303,7 @@ export class TerminalSession {
     }
 
     this.#phase = 'ready'
+    this.#startWatch()
     this.#emit()
   }
 
@@ -1226,6 +1327,8 @@ export class TerminalSession {
       console.warn('terminal: ignoring an unusable control message', message)
       return
     }
+    this.#whereAnswered = true
+    this.#watchAsked = false
     // A click since the question was asked outranks the answer to it, and so
     // does an answer to a question this session did not ask.
     if (!this.#awaitingWhere) return
@@ -1340,6 +1443,7 @@ export class TerminalSession {
       clearTimeout(this.#wakeProbe)
       this.#wakeProbe = null
     }
+    this.#stopWatch()
     // The next socket gets a full wait of its own.
     if (this.#orphanTimer) {
       clearTimeout(this.#orphanTimer)
@@ -1463,6 +1567,7 @@ export class TerminalSession {
     // and a throwaway tmux session that nothing is left alive to close.
     if (this.#wakeProbe) clearTimeout(this.#wakeProbe)
     if (this.#orphanTimer) clearTimeout(this.#orphanTimer)
+    this.#stopWatch()
     this.#orphanTimer = null
     this.#resizeTimer = null
     this.#retryTimer = null
@@ -1839,6 +1944,18 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
     nudgeRemeasure(hostRef.current, sessionRef.current)
   }, [fontSize])
 
+  // The theme class is put on by hand, and `theme` is never passed. React
+  // rewrites `className` whole when its string changes, and wterm keeps its own
+  // classes on the same element: a theme change took `focused` off a terminal
+  // that still had focus, and nothing puts it back until a real blur.
+  const wtermTheme = wtermThemeFor(theme, resolvedTheme)
+  useLayoutEffect(() => {
+    const el = hostRef.current?.querySelector('.wterm')
+    if (!el || !wtermTheme) return
+    el.classList.add(`theme-${wtermTheme}`)
+    return () => el.classList.remove(`theme-${wtermTheme}`)
+  }, [wtermTheme])
+
   const live = status.phase === 'ready'
 
   // Focus once, when the terminal first goes live. Not on every reconnect: the
@@ -1858,44 +1975,46 @@ function TerminalBody({ session, label, url, className, onStatusChange, ref }: T
       ref={hostRef}
       className={`relative h-full w-full overflow-hidden ${className ?? ''}`}
     >
-      <WTermView
-        ref={termRef}
-        autoResize
-        cursorBlink
-        onData={handleData}
-        onResize={handleResize}
-        className={`h-full w-full transition-opacity ${live ? '' : 'opacity-60'}`}
-        // Inline, not in a stylesheet: @wterm/dom defines --term-font-family on
-        // `.wterm` itself, so a rule of ours would have to out-specify it and
-        // win the import order of a stylesheet pulled in from a module. An
-        // inline custom property is beyond both arguments.
-        // The row height travels with the font size and is never set alone:
-        // @wterm/dom draws a row as a hard pixel box that does not follow the
-        // font, so a size raised by itself is text clipped by its own row.
-        //
-        // The padding is here for the same reason the font family is, and it is
-        // not a custom property: `@wterm/dom/src/terminal.css` sets
-        // `.wterm { padding: 12px }`, so beating it from a stylesheet of ours
-        // would mean out-specifying a selector AND winning the import order of
-        // a sheet pulled in from a module. Inline is beyond both arguments.
-        //
-        // 1px rather than 0 because it is the terminal's own border box that
-        // the grid is measured inside, and a hair of it is what keeps a glyph
-        // off the very edge; wterm subtracts whatever is here before it works
-        // out the columns, so the grid simply gets the 11px back on each side.
-        // The owner asked for this after a few days of use: the frame was the
-        // page's background colour around something that draws its own, and on
-        // a phone 24px of width is a column and a half.
-        style={
-          {
-            '--term-font-family': TERM_FONT_STACK,
-            '--term-font-size': `${fontSize}px`,
-            '--term-row-height': `${rowHeightFor(fontSize)}px`,
-            padding: '1px',
-          } as CSSProperties
-        }
-        theme={wtermThemeFor(theme, resolvedTheme)}
-      />
+      <div className={`h-full w-full transition-opacity ${live ? '' : 'opacity-60'}`}>
+        <WTermView
+          ref={termRef}
+          autoResize
+          cursorBlink
+          onData={handleData}
+          onResize={handleResize}
+          // Constant, for the reason given at `wtermTheme`.
+          className="h-full w-full"
+          // Inline, not in a stylesheet: @wterm/dom defines --term-font-family on
+          // `.wterm` itself, so a rule of ours would have to out-specify it and
+          // win the import order of a stylesheet pulled in from a module. An
+          // inline custom property is beyond both arguments.
+          // The row height travels with the font size and is never set alone:
+          // @wterm/dom draws a row as a hard pixel box that does not follow the
+          // font, so a size raised by itself is text clipped by its own row.
+          //
+          // The padding is here for the same reason the font family is, and it is
+          // not a custom property: `@wterm/dom/src/terminal.css` sets
+          // `.wterm { padding: 12px }`, so beating it from a stylesheet of ours
+          // would mean out-specifying a selector AND winning the import order of
+          // a sheet pulled in from a module. Inline is beyond both arguments.
+          //
+          // 1px rather than 0 because it is the terminal's own border box that
+          // the grid is measured inside, and a hair of it is what keeps a glyph
+          // off the very edge; wterm subtracts whatever is here before it works
+          // out the columns, so the grid simply gets the 11px back on each side.
+          // The owner asked for this after a few days of use: the frame was the
+          // page's background colour around something that draws its own, and on
+          // a phone 24px of width is a column and a half.
+          style={
+            {
+              '--term-font-family': TERM_FONT_STACK,
+              '--term-font-size': `${fontSize}px`,
+              '--term-row-height': `${rowHeightFor(fontSize)}px`,
+              padding: '1px',
+            } as CSSProperties
+          }
+        />
+      </div>
       <ConnectionPill
         status={status}
         session={label ?? session}

@@ -135,4 +135,39 @@ describe('the wake listeners', () => {
     window.dispatchEvent(new Event('pageshow'))
     expect(wake).toHaveBeenCalledTimes(2)
   })
+
+  it('watches the link only while the page is visible', () => {
+    vi.useFakeTimers()
+    const sent = vi.spyOn(StubWebSocket.prototype, 'send')
+    const sockets: StubWebSocket[] = []
+    vi.stubGlobal(
+      'WebSocket',
+      class extends StubWebSocket {
+        constructor(url: string) {
+          super(url)
+          sockets.push(this)
+        }
+      },
+    )
+    const term = makeSession()
+    term.start()
+    const [socket] = sockets
+    socket.readyState = 1
+    socket.onopen?.()
+    const opened = sent.mock.calls.length
+
+    setVisibility('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(30_000)
+    expect(sent.mock.calls.length).toBe(opened)
+
+    setVisibility('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    vi.advanceTimersByTime(5_000)
+    expect(sent.mock.calls.length).toBe(opened + 1)
+    term.stop()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.useRealTimers()
+  })
 })

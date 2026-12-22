@@ -96,6 +96,7 @@ func TestEveryManagementRouteIsBehindTheCookieAndTheOrigin(t *testing.T) {
 		{"rename window", "PATCH", "/api/windows/%400", `{"name":"renamed-by-a-stranger"}`},
 		{"label pane", "PATCH", "/api/panes/%250", `{"label":"set-by-a-stranger"}`},
 		{"zoom pane", "POST", "/api/panes/%250/zoom", ``},
+		{"answer pane", "POST", "/api/panes/%250/answer", `{"question":"Go?","choice":"Yes","number":1}`},
 		{"kill session", "DELETE", "/api/sessions/%240", `{"confirm":true}`},
 		{"kill window", "DELETE", "/api/windows/%400", `{"confirm":true}`},
 		{"kill pane", "DELETE", "/api/panes/%250", `{"confirm":true}`},
@@ -801,6 +802,9 @@ func (m *deadlineManager) SetLabel(ctx context.Context, _, _ string) error {
 func (m *deadlineManager) ToggleZoom(ctx context.Context, _ string) error {
 	return m.seen(ctx, "zoom pane")
 }
+func (m *deadlineManager) Answer(ctx context.Context, _, _, _ string, _ int) error {
+	return m.seen(ctx, "answer pane")
+}
 
 func (m *deadlineManager) KillSessionID(ctx context.Context, _ string) error {
 	return m.seen(ctx, "kill session")
@@ -837,6 +841,7 @@ var manageRoutes = []struct {
 	{"rename window", "PATCH", "/api/windows/%400", `{"name":"renamed"}`},
 	{"label pane", "PATCH", "/api/panes/%250", `{"label":"a label"}`},
 	{"zoom pane", "POST", "/api/panes/%250/zoom", ``},
+	{"answer pane", "POST", "/api/panes/%250/answer", `{"question":"Go?","choice":"Yes","number":1}`},
 	{"kill session", "DELETE", "/api/sessions/%240", `{"confirm":true}`},
 	{"kill window", "DELETE", "/api/windows/%400", `{"confirm":true}`},
 	{"kill pane", "DELETE", "/api/panes/%250", `{"confirm":true}`},

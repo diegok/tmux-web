@@ -113,6 +113,8 @@ type Manager interface {
 	RenameWindow(ctx context.Context, windowID, name string) error
 	SetLabel(ctx context.Context, paneID, label string) error
 	ToggleZoom(ctx context.Context, paneID string) error
+	// Answer types one digit, and only at the question the browser was showing.
+	Answer(ctx context.Context, paneID, question, choice string, number int) error
 	KillSessionID(ctx context.Context, sessionID string) error
 	KillWindow(ctx context.Context, windowID string) error
 	KillPane(ctx context.Context, paneID string) error
@@ -291,6 +293,24 @@ func (s *server) labelPane(w http.ResponseWriter, r *http.Request) {
 func (s *server) zoomPane(w http.ResponseWriter, r *http.Request) {
 	s.change(w, r, func(ctx context.Context) error {
 		return s.manage.ToggleZoom(ctx, r.PathValue("id"))
+	})
+}
+
+// answerPane picks a choice of the question a blocked agent is asking.
+//
+// It carries what the person read as well as the number, so that tmux.Answer can
+// refuse when the screen has moved on.
+func (s *server) answerPane(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Question string `json:"question"`
+		Choice   string `json:"choice"`
+		Number   int    `json:"number"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.Answer(ctx, r.PathValue("id"), body.Question, body.Choice, body.Number)
 	})
 }
 

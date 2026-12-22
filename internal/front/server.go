@@ -183,6 +183,7 @@ func localIdentity() (osUser, hostname string) {
 //	PATCH  /api/windows/{id}       device cookie + Origin rename
 //	PATCH  /api/panes/{id}         device cookie + Origin label
 //	POST   /api/panes/{id}/zoom    device cookie + Origin toggle zoom
+//	POST   /api/panes/{id}/answer  device cookie + Origin answer a blocked agent
 //	GET    /api/panes/{id}/capture device cookie          scrollback, once
 //	DELETE /api/sessions/{id}      device cookie + Origin kill, confirmed
 //	DELETE /api/windows/{id}       device cookie + Origin kill, confirmed
@@ -276,6 +277,7 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 	mux.Handle("PATCH /api/windows/{id}", cfg.Auth.Protect(http.HandlerFunc(s.renameWindow)))
 	mux.Handle("PATCH /api/panes/{id}", cfg.Auth.Protect(http.HandlerFunc(s.labelPane)))
 	mux.Handle("POST /api/panes/{id}/zoom", cfg.Auth.Protect(http.HandlerFunc(s.zoomPane)))
+	mux.Handle("POST /api/panes/{id}/answer", cfg.Auth.Protect(http.HandlerFunc(s.answerPane)))
 	mux.Handle("DELETE /api/sessions/{id}", cfg.Auth.Protect(http.HandlerFunc(s.killSession)))
 	mux.Handle("DELETE /api/windows/{id}", cfg.Auth.Protect(http.HandlerFunc(s.killWindow)))
 	mux.Handle("DELETE /api/panes/{id}", cfg.Auth.Protect(http.HandlerFunc(s.killPane)))

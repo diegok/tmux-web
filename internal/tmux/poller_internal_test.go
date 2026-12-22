@@ -2553,8 +2553,8 @@ func TestPollNowNeverRunsBesideTheTicker(t *testing.T) {
 }
 
 // Concurrent callers share one poll. Ten management requests landing together
-// must not cost ten polls -- each is a tmux fork plus a capture per agent pane,
-// and the whole point of the cached snapshot is that its cost is per interval
+// must not cost ten polls -- each is a tmux fork the one poll goroutine waits
+// for, and the whole point of the cached snapshot is that its cost is per interval
 // and not per reader.
 func TestPollNowCoalescesConcurrentCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

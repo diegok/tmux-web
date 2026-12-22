@@ -42,7 +42,7 @@ type Poller struct {
 	nowFn func() time.Time
 	// timeout bounds one whole poll -- the snapshot, and every capture it
 	// leads to -- and is what keeps a wedged tmux from parking the poll
-	// goroutine forever. See pollTimeout for the value and refresh for what a
+	// goroutine forever. See pollTimeout for the value and poll for what a
 	// poll that hits it looks like to the owner.
 	//
 	// A field rather than a constant so that it is derived from the interval,
@@ -68,7 +68,7 @@ type Poller struct {
 	// together on a poller that was not built for it, which is v1's poller and
 	// still the one every NewPollerFunc caller gets.
 	//
-	// classifier is touched only from refresh, which never runs concurrently
+	// classifier is touched only from poll, which never runs concurrently
 	// with itself: Start polls once synchronously and then from a single
 	// goroutine, so this needs no lock of its own. The mutex below guards the
 	// cached results, not the machinery that produces them.
@@ -87,7 +87,7 @@ type Poller struct {
 	git *gitReader
 
 	// The forced-poll machinery. PollNow does not poll; it asks the loop to,
-	// and waits. See PollNow for why it must not simply call refresh.
+	// and waits. See PollNow for why it must not simply poll.
 	//
 	// force carries one BATCH of waiting callers to the loop. Buffered at one,
 	// which is enough forever: a batch is created only when pending is nil, and
@@ -187,7 +187,7 @@ func NewPollerWith(o Options) *Poller {
 			// No map and no generation rather than empty ones, and nothing
 			// downstream needs a branch for either: reports[id] on a nil map is
 			// "", which is exactly what no report means, and HaveServerStart
-			// false is what sends refresh to startFn.
+			// false is what sends poll to startFn.
 			return Poll{Rows: rows}, err
 		}
 	}
@@ -292,30 +292,35 @@ func (p *Poller) Start(ctx context.Context) {
 	tick, stop := p.newTicker(p.interval)
 	go func() {
 		defer stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick:
-				p.refresh(ctx)
-			case batch := <-p.force:
-				// Cleared BEFORE the poll, not after. A caller that arrives
-				// while this poll is running asked after it started, so this
-				// poll cannot answer them: they open the next batch and get
-				// their own poll. Clearing afterwards would fold them into a
-				// read that predates the change they are waiting to see, which
-				// is the whole bug being fixed.
-				p.fmu.Lock()
-				p.pending = nil
-				p.fmu.Unlock()
-				// ctx, not the caller's. The poll is the daemon's work and
-				// carries the poll deadline; a browser that gave up must not
-				// abort a poll every other reader is about to be served.
-				p.refresh(ctx)
-				close(batch)
-			}
-		}
+		p.loop(ctx, tick)
 	}()
+}
+
+// loop is the one poll goroutine, from the second poll on.
+func (p *Poller) loop(ctx context.Context, tick <-chan time.Time) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick:
+			p.refresh(ctx)
+		case batch := <-p.force:
+			// Cleared BEFORE the poll, not after. A caller that arrives while
+			// this poll is running asked after it started, so this poll cannot
+			// answer them: they open the next batch and get their own poll.
+			// Clearing afterwards would fold them into a read that predates
+			// the change they are waiting to see, which is the whole bug being
+			// fixed.
+			p.fmu.Lock()
+			p.pending = nil
+			p.fmu.Unlock()
+			// ctx, not the caller's. The poll is the daemon's work and carries
+			// the poll deadline; a browser that gave up must not abort a poll
+			// every other reader is about to be served.
+			p.poll(ctx, true)
+			close(batch)
+		}
+	}
 }
 
 // errPollerStopped is what a forced poll gets when there is no loop to run it.
@@ -332,17 +337,17 @@ var errPollerStopped = errors.New("tmux: the poller has stopped")
 // points at nothing. Both frontend and design promised this was already
 // handled. Only the browser's re-fetch was: nothing re-polled.
 //
-// WHY IT DOES NOT JUST CALL refresh. refresh owns the classifier and the report
+// WHY IT DOES NOT JUST CALL poll. poll owns the classifier and the report
 // memory outright -- see the field comments -- and that ownership is what lets
-// them run without locks of their own. A second caller running refresh on a
+// them run without locks of their own. A second caller running poll on a
 // request goroutine would race the ticker's for those maps, and the damage
 // would not be a crash but a mis-stamped finish edge, which is a false done
 // badge. So a forced poll is a REQUEST to the one poll goroutine, and no two
 // polls ever overlap.
 //
 // WHAT IT COSTS, since a management verb can be held down. One poll: the same
-// batched fork the ticker makes, plus a capture per agent pane while a browser
-// is connected. Concurrent callers COALESCE -- they share one batch and one
+// batched fork the ticker makes, and no captures -- the rows are fresh and each
+// agent's state is carried over until the next tick; see carry. Concurrent callers COALESCE -- they share one batch and one
 // poll -- so a burst costs one poll for the burst rather than one each, and
 // because the polls are serialized on the one goroutine, the worst a caller can
 // do is keep that goroutine busy back to back. The ticker is deliberately NOT
@@ -384,7 +389,10 @@ func (p *Poller) PollNow(ctx context.Context) error {
 	}
 }
 
-// refresh replaces the cached snapshot, but only when the poll succeeded.
+// refresh is one poll on the ticker's grid.
+func (p *Poller) refresh(ctx context.Context) { p.poll(ctx, false) }
+
+// poll replaces the cached snapshot, but only when the read succeeded.
 //
 // A failed poll updates err and leaves the rows alone. tmux prints "server
 // exited unexpectedly" for a few milliseconds while a server shuts down, and
@@ -414,7 +422,7 @@ func (p *Poller) PollNow(ctx context.Context) error {
 // pane's missing state rather than a blank sidebar -- so a poll whose snapshot
 // arrived and whose captures did not is published with fresh rows and no agent
 // state, which is what "the capture failed" has always meant here.
-func (p *Poller) refresh(ctx context.Context) {
+func (p *Poller) poll(ctx context.Context, forced bool) {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
@@ -462,7 +470,7 @@ func (p *Poller) refresh(ctx context.Context) {
 	// started is the badge-integrity failure the whole feature rests on.
 	//
 	// Nothing else prunes it: while the server is down the snapshot fails and
-	// refresh returns above without reaching classify at all.
+	// poll returns without reaching classify at all.
 	//
 	// Only a *change* resets. A poll gap on the same server needs none: an edge
 	// after a snapshot outage reflects work that really happened. haveStart
@@ -490,7 +498,8 @@ func (p *Poller) refresh(ctx context.Context) {
 	// directory, and a directory means the same thing on both sides of a
 	// restart -- so there is nothing for a renumbering to invalidate, and
 	// dropping it would only re-walk three paths for no reason.
-	if p.classifier != nil && haveStart && start != p.ServerStart() {
+	restarted := haveStart && start != p.ServerStart()
+	if p.classifier != nil && restarted {
 		p.classifier.Retain(nil)
 		p.reports.Retain(nil)
 	}
@@ -498,7 +507,15 @@ func (p *Poller) refresh(ctx context.Context) {
 	// Before publishing, so no reader ever sees a row between its snapshot
 	// fields being set and its state being decided.
 	if err == nil {
-		p.classify(ctx, res.Rows, res.Reports)
+		if forced {
+			prev := p.Latest()
+			if restarted {
+				prev = nil // the same ids, on somebody else's panes
+			}
+			p.carry(res.Rows, res.Reports, prev)
+		} else {
+			p.classify(ctx, res.Rows, res.Reports)
+		}
 		p.branches(res.Rows)
 	}
 
@@ -637,19 +654,7 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 				}
 			}
 			if stands {
-				rows[i].AgentState = rep.State
-				rows[i].Activity = rep.Activity
-				rows[i].StateSource = SourceEvent
-				if rep.State == StateIdle && p.reports.Confirmed(rows[i].PaneID, connected) {
-					// Derived, not stamped: no memory of a previous report, no
-					// edge. Read the option, get the answer -- which is why it
-					// survives a daemon restart. See Task 10.
-					//
-					// Suppressed while the window is open rather than stamped
-					// and retracted: a done badge that has landed on three
-					// devices does not un-land.
-					rows[i].FinishedAt = rep.Timestamp
-				}
+				p.applyReport(&rows[i], rep, connected)
 				// Outside the window the capture is skipped entirely, and this
 				// pane is then deliberately NOT added to `captured`: see Retain
 				// below.
@@ -727,6 +732,83 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 		// sets everChanged -- the flag that licenses a time.Now() finish stamp.
 		p.classifier.Retain(captured)
 	}
+}
+
+// applyReport writes a report that is in force into its pane's row.
+func (p *Poller) applyReport(row *Row, rep Report, connected bool) {
+	row.AgentState = rep.State
+	row.Activity = rep.Activity
+	row.StateSource = SourceEvent
+	if rep.State == StateIdle && p.reports.Confirmed(row.PaneID, connected) {
+		// Derived, not stamped: no memory of a previous report, no edge. Read
+		// the option, get the answer -- which is why it survives a daemon
+		// restart. See Task 10.
+		//
+		// Suppressed while the window is open rather than stamped and
+		// retracted: a done badge that has landed on three devices does not
+		// un-land.
+		row.FinishedAt = rep.Timestamp
+	}
+}
+
+// carry is classify for a FORCED poll: it decides states from the reports and
+// from prev, the snapshot being replaced, and never looks at a screen.
+//
+// settleAfter, NIdle and NBlocked all count polls and mean time: each is
+// written for polls an interval apart. A forced poll lands whenever the owner
+// pressed something, and two of them inside a second capture the same frame of
+// a spinner -- which counted, reads as a settled screen and stamps a done badge
+// on an agent mid-run. So a forced poll adds no evidence at all. Skipping the
+// captures is also what keeps it to one fork, and the owner is waiting on it.
+//
+// A report is still read, because it costs no fork and is dated by its writer:
+// observing one twice is the same as observing it once. Its evidence window
+// waits for the ticker, exactly as it does for a poll whose capture failed.
+//
+// prev speaks only for the same pane running the same agent. Anything else --
+// a new pane, a shell that has just become claude -- has no state until the
+// next tick, and what the classifier remembered under its id is dropped.
+func (p *Poller) carry(rows []Row, reports map[string]string, prev []Row) {
+	if p.classifier == nil {
+		return
+	}
+	connected := p.connected()
+	before := make(map[string]Row, len(prev))
+	for _, r := range prev {
+		before[r.PaneID] = r
+	}
+	var agents, same []string
+	now := p.nowFn()
+	for i := range rows {
+		row := &rows[i]
+		if KnownAgent(row.Command) == "" {
+			continue
+		}
+		agents = append(agents, row.PaneID)
+		was, ok := before[row.PaneID]
+		ok = ok && was.Command == row.Command
+		if ok {
+			same = append(same, row.PaneID)
+		}
+		if rep, inForce := p.reports.Observe(row.PaneID, reports[row.PaneID], row.Command, now); inForce {
+			p.applyReport(row, rep, connected)
+			continue
+		}
+		// Not with nobody watching: classify leaves such a pane empty rather
+		// than frozen, and so does this.
+		if ok && connected {
+			row.AgentState = was.AgentState
+			row.FinishedAt = was.FinishedAt
+			row.StateSource = was.StateSource
+			row.Activity = was.Activity
+			row.Question = was.Question
+		}
+	}
+	p.reports.Retain(agents)
+	if !connected {
+		same = nil // as classify: a reconnect settles from scratch
+	}
+	p.classifier.Retain(same)
 }
 
 // Latest returns the most recent successful snapshot without forking tmux.

@@ -124,6 +124,41 @@ type Manager interface {
 	CaptureRange(ctx context.Context, paneID string, lines int) (text string, truncated bool, err error)
 }
 
+// run carries out one management verb and forces the poll that follows it,
+// answering the request itself and reporting false when the verb failed.
+//
+// The order is the point, and is why it is written once: settle runs whether
+// or not the verb worked, and before a byte of either answer. See settle.
+func (s *server) run(w http.ResponseWriter, r *http.Request, verb func(context.Context) error) bool {
+	ctx, cancel := manageCtx(r)
+	defer cancel()
+	err := verb(ctx)
+	s.settle(ctx)
+	if err != nil {
+		writeManageError(ctx, w, err)
+		return false
+	}
+	return true
+}
+
+// create runs a verb that makes something, and answers with its id.
+func (s *server) create(w http.ResponseWriter, r *http.Request, verb func(context.Context) (string, error)) {
+	var id string
+	if s.run(w, r, func(ctx context.Context) (err error) {
+		id, err = verb(ctx)
+		return err
+	}) {
+		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	}
+}
+
+// change runs a verb that has nothing to say beyond having worked.
+func (s *server) change(w http.ResponseWriter, r *http.Request, verb func(context.Context) error) {
+	if s.run(w, r, verb) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // -- create -----------------------------------------------------------------
 
 func (s *server) createSession(w http.ResponseWriter, r *http.Request) {
@@ -137,15 +172,9 @@ func (s *server) createSession(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	id, err := s.manage.NewSession(ctx, body.Name, body.Path)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	s.create(w, r, func(ctx context.Context) (string, error) {
+		return s.manage.NewSession(ctx, body.Name, body.Path)
+	})
 }
 
 func (s *server) createWindow(w http.ResponseWriter, r *http.Request) {
@@ -162,15 +191,9 @@ func (s *server) createWindow(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	id, err := s.manage.NewWindow(ctx, body.Session, body.Name, body.FromPane)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	s.create(w, r, func(ctx context.Context) (string, error) {
+		return s.manage.NewWindow(ctx, body.Session, body.Name, body.FromPane)
+	})
 }
 
 // resumeAgent opens a window in a pane's directory running that agent's own
@@ -202,15 +225,9 @@ func (s *server) resumeAgent(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	id, err := s.manage.ResumeAgent(ctx, body.Session, body.FromPane, body.Agent)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	s.create(w, r, func(ctx context.Context) (string, error) {
+		return s.manage.ResumeAgent(ctx, body.Session, body.FromPane, body.Agent)
+	})
 }
 
 func (s *server) createPane(w http.ResponseWriter, r *http.Request) {
@@ -221,15 +238,9 @@ func (s *server) createPane(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	id, err := s.manage.SplitPane(ctx, body.Pane, body.Direction)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	s.create(w, r, func(ctx context.Context) (string, error) {
+		return s.manage.SplitPane(ctx, body.Pane, body.Direction)
+	})
 }
 
 // -- rename, label, zoom ----------------------------------------------------
@@ -241,15 +252,9 @@ func (s *server) renameSession(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.RenameSession(ctx, r.PathValue("id"), body.Name)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.RenameSession(ctx, r.PathValue("id"), body.Name)
+	})
 }
 
 func (s *server) renameWindow(w http.ResponseWriter, r *http.Request) {
@@ -259,15 +264,9 @@ func (s *server) renameWindow(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.RenameWindow(ctx, r.PathValue("id"), body.Name)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.RenameWindow(ctx, r.PathValue("id"), body.Name)
+	})
 }
 
 // labelPane sets a pane's label. An empty label clears it, which is the
@@ -279,15 +278,9 @@ func (s *server) labelPane(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.SetLabel(ctx, r.PathValue("id"), body.Label)
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.SetLabel(ctx, r.PathValue("id"), body.Label)
+	})
 }
 
 // zoomPane toggles the zoom of the window containing a pane.
@@ -296,15 +289,9 @@ func (s *server) labelPane(w http.ResponseWriter, r *http.Request) {
 // matters -- it is its own undo -- and there is nothing for a confirmation to
 // protect.
 func (s *server) zoomPane(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.ToggleZoom(ctx, r.PathValue("id"))
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.ToggleZoom(ctx, r.PathValue("id"))
+	})
 }
 
 // -- kill -------------------------------------------------------------------
@@ -313,45 +300,27 @@ func (s *server) killSession(w http.ResponseWriter, r *http.Request) {
 	if !confirmed(w, r) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.KillSessionID(ctx, r.PathValue("id"))
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.KillSessionID(ctx, r.PathValue("id"))
+	})
 }
 
 func (s *server) killWindow(w http.ResponseWriter, r *http.Request) {
 	if !confirmed(w, r) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.KillWindow(ctx, r.PathValue("id"))
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.KillWindow(ctx, r.PathValue("id"))
+	})
 }
 
 func (s *server) killPane(w http.ResponseWriter, r *http.Request) {
 	if !confirmed(w, r) {
 		return
 	}
-	ctx, cancel := manageCtx(r)
-	defer cancel()
-	err := s.manage.KillPane(ctx, r.PathValue("id"))
-	s.settle(ctx)
-	if err != nil {
-		writeManageError(ctx, w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.change(w, r, func(ctx context.Context) error {
+		return s.manage.KillPane(ctx, r.PathValue("id"))
+	})
 }
 
 // confirmed reports whether a delete carries {"confirm": true}, answering the

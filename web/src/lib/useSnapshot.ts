@@ -1007,7 +1007,7 @@ export function chooseSession(
 export interface SessionChoice {
   /** The session the user last clicked, or the one remembered from a reload. */
   picked: string | null
-  /** `?session=`, which pins the tab and disables every rule below. */
+  /** `?session=`, which disables every rule below until a click leaves it. */
   forced: string | null
   /** Whether the snapshot has ever answered. */
   loaded: boolean
@@ -1037,6 +1037,27 @@ export function resolveSession(
   if (forced) return forced
   if (picked && (!loaded || groups.some((g) => g.key === picked))) return picked
   return chooseSession(groups, picked)
+}
+
+/**
+ * Whether going to a pane of `groupKey` keeps a `?session=` tab where it is
+ * pinned.
+ *
+ * A pin is typed by hand, as a live name or a `$N`, and a click carries the
+ * group key, so the two can name one session and not compare equal. The key
+ * goes first because that is how `attachTarget` reads it: after a rename, one
+ * group's frozen key can be another session's name.
+ */
+export function pinHolds(
+  groups: readonly SessionNode[],
+  forced: string | null,
+  groupKey: string,
+): boolean {
+  if (!forced) return false
+  const pinned =
+    groups.find((g) => g.key === forced) ??
+    groups.find((g) => g.sessionId === forced || g.name === forced)
+  return pinned?.key === groupKey
 }
 
 /**
@@ -1315,11 +1336,13 @@ export interface SnapshotPollerOptions {
  * holding open either way. Ten hidden tabs are ten reads a minute; nothing here
  * needs coalescing.
  *
- * **Only one request is ever in flight.** The next poll is scheduled after the
- * previous one settles, not on a fixed interval, so a slow response cannot
+ * **Only one request is ever listened to.** The next poll is scheduled after
+ * the previous one settles, not on a fixed interval, so a slow response cannot
  * stack requests behind it -- and that is also what keeps a wake from racing a
  * hidden request already on the wire, since two answers can never land out of
- * order and put an older tree on screen than the one already there.
+ * order and put an older tree on screen than the one already there. `refresh()`
+ * does not wait its turn; it aborts the request it replaces, which from then on
+ * has no say in the state or the schedule.
  */
 export class SnapshotPoller {
   readonly #opts: SnapshotPollerOptions
@@ -1401,9 +1424,21 @@ export class SnapshotPoller {
     void this.#poll()
   }
 
-  /** Poll now instead of waiting out the interval; the Retry button. */
+  /**
+   * Poll now instead of waiting out the interval: the Retry button, and the
+   * read after every management verb.
+   *
+   * A request already out is replaced rather than waited for. It was asked
+   * before whatever the caller did, and on a dead link it may be seconds from
+   * giving up.
+   */
   refresh(): void {
     if (this.#stopped) return
+    const replaced = this.#inFlight
+    this.#inFlight = null
+    replaced?.abort()
+    // What a wake was owed is a poll newer than itself, and this is one.
+    this.#wakePending = false
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
     void this.#poll()
@@ -1416,13 +1451,16 @@ export class SnapshotPoller {
     const timeout = setTimeout(() => controller.abort(), this.#timeoutMs)
     try {
       const payload = await this.#fetcher(controller.signal)
-      if (!this.#stopped) this.#succeeded(payload)
+      // Not ours any more after a `stop()` or a `refresh()`.
+      if (this.#inFlight === controller) this.#succeeded(payload)
     } catch (err) {
-      if (!this.#stopped) this.#failed(err)
+      if (this.#inFlight === controller) this.#failed(err)
     } finally {
       clearTimeout(timeout)
-      if (this.#inFlight === controller) this.#inFlight = null
-      this.#schedule()
+      if (this.#inFlight === controller) {
+        this.#inFlight = null
+        this.#schedule()
+      }
     }
   }
 

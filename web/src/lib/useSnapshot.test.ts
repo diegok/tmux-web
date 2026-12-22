@@ -21,6 +21,7 @@ import {
   parseRememberedTarget,
   parseSnapshot,
   readSeen,
+  pinHolds,
   resolveSession,
   seenKey,
   sessionState,
@@ -814,6 +815,43 @@ describe('resolveSession', () => {
   })
 })
 
+describe('pinHolds', () => {
+  const groups = groupRows([
+    row({ groupKey: 'work3', sessionName: 'api', sessionId: '$4', paneId: '%0' }),
+    row({ groupKey: 'admin', sessionName: 'admin', sessionId: '$5', paneId: '%1' }),
+  ])
+
+  it('holds for a pane of the session the tab is pinned to, however it was typed', () => {
+    // `?session=` takes a live name or an id, and neither is the group key a
+    // click carries. A click there leaves nothing, so it must not drop the pin.
+    expect(pinHolds(groups, 'api', 'work3')).toBe(true)
+    expect(pinHolds(groups, '$4', 'work3')).toBe(true)
+    expect(pinHolds(groups, 'admin', 'admin')).toBe(true)
+  })
+
+  it('does not hold for a pane of another session', () => {
+    expect(pinHolds(groups, 'api', 'admin')).toBe(false)
+    expect(pinHolds(groups, '$4', 'admin')).toBe(false)
+    expect(pinHolds(groups, 'ghost', 'admin')).toBe(false)
+  })
+
+  it('reads a pin as a group key first, as attachTarget does', () => {
+    // "work3" is the frozen key of the group now called "api", and somebody
+    // has since made a new session under the old name.
+    const both = groupRows([
+      row({ groupKey: 'new', sessionName: 'work3', sessionId: '$9', paneId: '%9' }),
+      row({ groupKey: 'work3', sessionName: 'api', sessionId: '$4', paneId: '%0' }),
+    ])
+    expect(attachTarget(both, 'work3')).toBe('$4')
+    expect(pinHolds(both, 'work3', 'work3')).toBe(true)
+    expect(pinHolds(both, 'work3', 'new')).toBe(false)
+  })
+
+  it('never holds in a tab that is not pinned', () => {
+    expect(pinHolds(groups, null, 'work3')).toBe(false)
+  })
+})
+
 describe('attachTarget', () => {
   // The shape the bug needs: a session renamed *after* its group existed, which
   // is every session this app has ever attached to. tmux froze `session_group`
@@ -1002,12 +1040,14 @@ describe('one page load, one socket', () => {
 function harness(opts: { hidden?: () => boolean } = {}) {
   const states: SnapshotState[] = []
   const calls: { resolve: (p: SnapshotPayload) => void; reject: (e: unknown) => void }[] = []
+  const signals: AbortSignal[] = []
   let queued: (() => SnapshotPayload | Promise<SnapshotPayload>) | null = null
 
   const poller = new SnapshotPoller({
     onState: (s) => states.push(s),
     isHidden: opts.hidden ?? (() => false),
-    fetcher: () => {
+    fetcher: (signal) => {
+      signals.push(signal)
       if (queued) return Promise.resolve(queued())
       return new Promise<SnapshotPayload>((resolve, reject) => calls.push({ resolve, reject }))
     },
@@ -1017,6 +1057,7 @@ function harness(opts: { hidden?: () => boolean } = {}) {
     poller,
     states,
     calls,
+    signals,
     /** Every later poll answers with this until told otherwise. */
     answerWith(fn: () => SnapshotPayload) {
       queued = fn
@@ -1294,12 +1335,8 @@ describe('SnapshotPoller', () => {
     await h.tick(0)
     expect(h.calls).toHaveLength(1)
 
-    // The interval elapses several times while the first request hangs, and an
-    // impatient user hits Retry on top of it.
+    // The interval elapses several times while the first request hangs.
     await h.tick(POLL_INTERVAL_MS * 4)
-    h.poller.refresh()
-    h.poller.refresh()
-    await h.tick(0)
     expect(h.calls).toHaveLength(1)
 
     h.calls[0].resolve(ok({ panes: scrambled }))
@@ -1326,6 +1363,57 @@ describe('SnapshotPoller', () => {
     expect(states).toHaveLength(1)
     expect(states[0].error).toBe('aborted')
     poller.stop()
+  })
+
+  it('refresh() replaces a request already out, whose answer may predate the call', async () => {
+    // Asked before the kill it is meant to show, or hung on a dead link: either
+    // way waiting for it is not an answer to "now".
+    const h = harness()
+    h.poller.start()
+    await h.tick(0)
+    h.poller.refresh()
+    expect(h.calls).toHaveLength(2)
+    expect(h.signals.map((s) => s.aborted)).toEqual([true, false])
+
+    // The replaced request reports nothing, however late or however it ends:
+    // not an older tree over the newer one, and not a failure.
+    const older = scrambled.map((r) => (r.paneId === '%4' ? { ...r, command: 'zsh' } : r))
+    h.calls[1].resolve(ok({ panes: scrambled }))
+    await h.tick(0)
+    h.calls[0].resolve(ok({ panes: older }))
+    await h.tick(0)
+    expect(h.states).toHaveLength(1)
+    expect(h.last.rows.find((r) => r.paneId === '%4')?.command).toBe('claude')
+
+    // And it armed no second loop on its way out.
+    expect(vi.getTimerCount()).toBe(1)
+    await h.tick()
+    expect(h.calls).toHaveLength(3)
+  })
+
+  it('a request refresh() replaced is not counted as trouble', async () => {
+    const h = harness()
+    h.poller.start()
+    await h.tick(0)
+    h.poller.refresh()
+    h.calls[0].reject(new Error('aborted'))
+    await h.tick(0)
+    expect(h.states).toHaveLength(0)
+    // Nor does its end schedule a poll beside the one still out.
+    await h.tick(POLL_INTERVAL_MS * 2)
+    expect(h.calls).toHaveLength(2)
+  })
+
+  it('refresh() pays the poll a wake was owed', async () => {
+    const h = harness()
+    h.poller.start()
+    await h.tick(0)
+    h.poller.wake()
+    h.poller.refresh()
+    h.calls[1].resolve(ok({ panes: scrambled }))
+    await h.tick(0)
+    // The refresh went out after the wake, so its answer is the fresh one.
+    expect(h.calls).toHaveLength(2)
   })
 
   it('refresh() polls now instead of waiting out the interval', async () => {

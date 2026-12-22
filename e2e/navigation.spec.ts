@@ -73,6 +73,55 @@ test('a pane picked in the palette gets the keyboard, in this session and in ano
   await typingReaches(page, tmuxWeb, far, 'cross-session')
 })
 
+test('a ?session= pin holds until a click leaves it, and the click is not undone by a reload', async ({
+  page,
+  tmuxWeb,
+}) => {
+  // `aaa` sorts first, so it is where a tab that ignored its pin would go.
+  const near = addWindow(tmuxWeb, 'near')
+  tmuxWeb.tmux('new-session', '-d', '-s', 'aaa', '-n', 'first', 'sh')
+  const far = addSession(tmuxWeb, 'far')
+  await enroll(page, tmuxWeb, 'laptop')
+  const attachedTo = () =>
+    tmuxWeb
+      .tmux('list-sessions', '-F', '#{session_name} #{session_group}')
+      .split('\n')
+      .filter((s) => s.startsWith('_web-'))
+      .map((s) => s.split(' ')[1])
+
+  // Pinned by id, which is not the group key the sidebar's rows carry.
+  const id = tmuxWeb.tmux('display-message', '-p', '-t', `=${BASE_SESSION}:`, '#{session_id}')
+  const pinned = `${tmuxWeb.baseURL}/?session=${encodeURIComponent(id)}`
+  await page.goto(pinned)
+  await expect(windowRow(page, 'far')).toBeVisible()
+  await expect(pill(page)).toHaveCount(0)
+  // No click: several polls, a reload, and it has not moved.
+  await page.waitForTimeout(3_500)
+  await page.reload()
+  await expect(windowRow(page, 'far')).toBeVisible()
+  await expect.poll(attachedTo).toEqual([BASE_SESSION])
+  await expect(page).toHaveURL(pinned)
+
+  // A click inside the pinned session goes there and leaves the pin alone.
+  await windowRow(page, 'near').click()
+  await expect(breadcrumb(page)).toContainText('near')
+  await expect(pill(page)).toHaveCount(0)
+  await typingReaches(page, tmuxWeb, near, 'inside-the-pin')
+  await expect(page).toHaveURL(pinned)
+
+  // A click in another session goes there, for real and for good.
+  await windowRow(page, 'far').click()
+  await expect(breadcrumb(page)).toContainText('far')
+  await expect(page.getByText('inside-the-pin-arrived')).toHaveCount(0)
+  await expect(pill(page)).toHaveCount(0)
+  await typingReaches(page, tmuxWeb, far, 'left-the-pin')
+  await expect(page).toHaveURL(`${tmuxWeb.baseURL}/`)
+
+  await page.reload()
+  await expect(page.getByText('left-the-pin-arrived').first()).toBeVisible()
+  await expect.poll(attachedTo).toEqual([OTHER_SESSION])
+})
+
 test('hiding the reply box from the palette gives the keyboard back to the pane', async ({
   page,
   tmuxWeb,

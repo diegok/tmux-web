@@ -14,7 +14,7 @@
 
 import { describe, expect, it } from 'vitest'
 
-import { focusAfterSelect, pendingStep } from './App'
+import { focusAfterSelect, pendingStep, unpinnedUrl } from './App'
 import type { TerminalPhase, TerminalStatus } from '@/components/Terminal'
 
 /** A terminal status, defaulting to a live socket that reports no pane. */
@@ -72,6 +72,16 @@ describe('pendingStep', () => {
     for (const phase of dead) {
       expect(pendingStep('%7', status({ phase, pane: '%7' })), phase).toBe('hold')
     }
+  })
+})
+
+describe('unpinnedUrl', () => {
+  it('drops ?session= and nothing else', () => {
+    // A reload has to land where the click went, and this parameter outranks
+    // everything the tab remembers.
+    expect(unpinnedUrl('http://h:1/?session=work')).toBe('http://h:1/')
+    expect(unpinnedUrl('http://h:1/x?a=1&session=%244&b=2#frag')).toBe('http://h:1/x?a=1&b=2#frag')
+    expect(unpinnedUrl('http://h:1/')).toBe('http://h:1/')
   })
 })
 

@@ -75,6 +75,7 @@ import {
   isSessionId,
   parseRememberedTarget,
   landedLabel,
+  pinHolds,
   resolveSession,
   succeedPane,
   useSeenPanes,
@@ -139,10 +140,22 @@ function storeTarget(remembered: RememberedTarget): void {
  * `?session=` pins the tab to a base session by hand. It is also an escape
  * hatch: a tab started this way is never moved by the resolver below, so a
  * session the snapshot cannot see -- because the whole poll is failing -- can
- * still be attached to.
+ * still be attached to. The resolver, and not the person: clicking a pane of
+ * another session goes there and ends the pin.
  */
 function forcedSession(): string | null {
   return new URLSearchParams(window.location.search).get('session')
+}
+
+/**
+ * This page's address with the pin taken off, for a click that left it. While
+ * the parameter is there a reload would go back, over everything the tab
+ * remembers.
+ */
+export function unpinnedUrl(href: string): string {
+  const url = new URL(href)
+  url.searchParams.delete('session')
+  return url.href
 }
 
 /** What a caller of `handleSelectPane` can ask for beyond the pane itself. */
@@ -224,8 +237,9 @@ export default function App() {
   const [status, setStatus] = useState<TerminalStatus | null>(null)
 
   // Read once. `?session=` also disables the resolver below, so a tab pinned by
-  // hand is never moved by a snapshot that cannot see its session.
-  const [forced] = useState(forcedSession)
+  // hand is never moved by a snapshot that cannot see its session. Only
+  // `handleSelectPane` clears it.
+  const [forced, setForced] = useState(forcedSession)
   const [picked, setPicked] = useState<string | null>(() => forced ?? readStoredSession())
 
   // Read once, for the same reason `forced` is: this is what the *first* render
@@ -364,7 +378,11 @@ export default function App() {
 
   const handleSelectPane = useCallback(
     (paneId: string, groupKey: string, opts?: SelectPaneOptions) => {
-      if (groupKey !== session) {
+      if (groupKey !== session && !pinHolds(groups, forced, groupKey)) {
+        if (forced) {
+          setForced(null)
+          window.history.replaceState(window.history.state, '', unpinnedUrl(window.location.href))
+        }
         pendingFocus.current = focusAfterSelect(opts)
         setPendingPane(paneId)
         setPicked(groupKey)
@@ -386,7 +404,7 @@ export default function App() {
       // they close instead. See `focusAfterSelect`.
       if (focusAfterSelect(opts)) focusTerminal()
     },
-    [session, focusTerminal],
+    [session, groups, forced, focusTerminal],
   )
 
   // The pane the sidebar highlights and the breadcrumb describes: what the

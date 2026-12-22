@@ -220,7 +220,7 @@ func (h *TerminalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, wsAcceptOptions())
+	conn, err := websocket.Accept(limitUnsent(w), r, wsAcceptOptions())
 	if err != nil {
 		return // Accept has already written the response
 	}

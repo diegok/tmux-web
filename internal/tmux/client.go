@@ -55,7 +55,11 @@ func LiteralArg(s string) string {
 }
 
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, "tmux", append(append([]string{}, c.base...), args...)...)
+	// -u says this client can be sent UTF-8, whatever locale the daemon was
+	// started in. Without it, and outside tmux, a C locale makes tmux rewrite
+	// every control and non-ASCII byte of its output to "_" -- Sep included, so
+	// no record parses at all.
+	return exec.CommandContext(ctx, "tmux", append(append([]string{"-u"}, c.base...), args...)...)
 }
 
 // runKeepingOutput is Run for a command whose stdout is worth having even when
@@ -100,7 +104,8 @@ func (c *Client) Run(ctx context.Context, args ...string) (string, error) {
 	return out, nil
 }
 
-// batchArgs is the one tmux invocation the poller makes per refresh: the
+// batchArgs is the one tmux invocation the poller makes per refresh -- sent
+// through withoutTabs, and again bare when that hid a pane: the
 // snapshot, then the reports, then the working directories, then the server's
 // generation, in command order.
 //
@@ -120,6 +125,63 @@ var batchArgs = func() []string {
 		";", "list-panes", "-a", "-F", PathFormat,
 		";", "display-message", "-p", StartFormat,
 	}
+}
+
+// ownersPanes keeps list-panes off this app's own sessions.
+//
+// Every open tab is a session grouped onto the owner's, so `list-panes -a`
+// lists every pane once more per tab, in each of the three blocks, and Dedupe
+// throws the copies away. The expansion happens inside tmux, which is one
+// thread: while it lists, it is not echoing anybody's keystrokes.
+const ownersPanes = "#{!=:#{" + AppOption + "},1}"
+
+// tabsFormat is one line per session for tabsAreCopies.
+var tabsFormat = strings.Join([]string{tabsTag, "#{" + AppOption + "}", "#{session_group}"}, Sep)
+
+// withoutTabs is the batched read with ownersPanes on each list-panes, behind
+// the session list that says whether that filter hid anything.
+func withoutTabs(batch []string) []string {
+	args := []string{"list-sessions", "-F", tabsFormat, ";"}
+	for _, a := range batch {
+		args = append(args, a)
+		if a == "-a" {
+			args = append(args, "-f", ownersPanes)
+		}
+	}
+	return args
+}
+
+// tabsAreCopies reports whether every pane of this app's sessions is also in a
+// session the filtered read did list.
+//
+// It is when each app session shares a group with one that is not ours: grouped
+// sessions hold the same windows, always. It is not once the owner kills the
+// base session under an open tab -- the panes live on in the tab's session
+// alone, and Dedupe's comment says what losing them would mean. Then, and
+// whenever this block did not arrive (a tmux that will not take -f fails the
+// whole command line), the caller reads again without the filter.
+func tabsAreCopies(out string) bool {
+	read := false
+	var ours []string
+	owners := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.SplitN(line, Sep, 3)
+		if len(f) != 3 || f[0] != tabsTag {
+			continue
+		}
+		read = true
+		if f[1] == "1" {
+			ours = append(ours, f[2])
+		} else if f[2] != "" {
+			owners[f[2]] = true
+		}
+	}
+	for _, group := range ours {
+		if !owners[group] {
+			return false
+		}
+	}
+	return read
 }
 
 // Poll is everything one refresh needs from tmux, read in one fork.
@@ -161,7 +223,10 @@ type Poll struct {
 // one invocation, against 4.9-5.2ms for the same three blocks plus a separate
 // display-message. The fork is the cost, so removing one halves it.
 func (c *Client) Poll(ctx context.Context) (Poll, error) {
-	out, err := c.runKeepingOutput(ctx, batchArgs()...)
+	out, err := c.runKeepingOutput(ctx, withoutTabs(batchArgs())...)
+	if (err == nil || !noServer(err.Error())) && !tabsAreCopies(out) {
+		out, err = c.runKeepingOutput(ctx, batchArgs()...)
+	}
 	if err != nil && noServer(err.Error()) {
 		// No panes, and a generation that is KNOWN to be empty -- not a
 		// generation that failed to arrive. The distinction is the poller's
@@ -180,6 +245,9 @@ func (c *Client) Poll(ctx context.Context) (Poll, error) {
 	// rule matters more, not less: it is one more way for a whole sidebar to go
 	// blank over a feature that degrades perfectly well on its own.
 	if err != nil && len(rows) == 0 {
+		return Poll{}, err
+	}
+	if err := unreadable(rows, dropped); err != nil {
 		return Poll{}, err
 	}
 	if err != nil {
@@ -204,6 +272,18 @@ func (c *Client) Poll(ctx context.Context) (Poll, error) {
 	}, nil
 }
 
+// unreadable is the error for a snapshot that had rows and yielded none.
+//
+// One malformed row is a pane missing from the sidebar and is logged. All of
+// them is not a machine with no panes, and must not be published as one: an
+// error keeps the last good tree on screen and says why it is not moving.
+func unreadable(rows []Row, dropped int) error {
+	if len(rows) > 0 || dropped == 0 {
+		return nil
+	}
+	return fmt.Errorf("tmux snapshot: none of the %d rows tmux listed could be read", dropped)
+}
+
 // Snapshot returns one row per pane, deduplicated across session groups.
 //
 // Row.Path is "" on every row: this is the single-command read, and the path
@@ -222,6 +302,9 @@ func (c *Client) Snapshot(ctx context.Context) ([]Row, error) {
 	}
 	rows, dropped, err := ParseRows(out)
 	if err != nil {
+		return nil, err
+	}
+	if err := unreadable(rows, dropped); err != nil {
 		return nil, err
 	}
 	if dropped > 0 {

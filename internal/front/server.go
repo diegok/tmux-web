@@ -1023,9 +1023,9 @@ func newDaemon(cfg Config) (*daemon, error) {
 			// pane's working directory and the server's generation. No
 			// ServerStart beside it: that is the fork the batch removed, and
 			// NewPollerWith refuses both.
-			Poll:      tm.Poll,
-			Capture:   tm.Capture,
-			Connected: registry.Live,
+			Poll:       tm.Poll,
+			CaptureAll: tm.CaptureAll,
+			Connected:  registry.Live,
 			// The pane's git branch, read off the disk by a goroutine of the
 			// poller's own -- no fork, and nothing the poll waits for. See
 			// gitReader for why it is not simply read inline.

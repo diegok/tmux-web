@@ -13,10 +13,10 @@ import (
 //
 // The cost is per interval, never per reader: ten tabs polling /api/snapshot
 // re-read the same cached bytes. What the interval costs is the snapshot, the
-// server generation beside it, and -- only while a browser is connected -- one
-// capture per pane running a known agent. Three agents is two forks a second,
-// which is the trade the design makes and the reason both of those conditions
-// are checked rather than assumed.
+// server generation beside it, and -- only while a browser is connected -- the
+// screens of the panes running a known agent. Over CaptureAll that is two forks
+// a poll however many agents there are, which is the trade the design makes and
+// the reason both of those conditions are checked rather than assumed.
 type Poller struct {
 	interval time.Duration
 	// fn produces one poll's worth of tmux state: the rows, and -- when the
@@ -72,7 +72,7 @@ type Poller struct {
 	// with itself: Start polls once synchronously and then from a single
 	// goroutine, so this needs no lock of its own. The mutex below guards the
 	// cached results, not the machinery that produces them.
-	capture    func(ctx context.Context, paneID string) (string, error)
+	captureAll func(ctx context.Context, paneIDs []string) map[string]string
 	connected  func() bool
 	classifier *Classifier
 	// reports is the other authority, and it outranks the classifier: a fresh
@@ -143,8 +143,12 @@ type Options struct {
 	// Not whether anyone is looking at a particular pane: that would leave the
 	// sidebar blank for exactly the agents the user is not watching, which is
 	// what the sidebar is for.
-	Capture   func(ctx context.Context, paneID string) (string, error)
-	Connected func() bool
+	Capture func(ctx context.Context, paneID string) (string, error)
+	// CaptureAll is Capture for every pane one poll needs, in one call: an
+	// entry per pane it could read, and none for one it could not. Set this
+	// INSTEAD of Capture, which costs a fork per pane.
+	CaptureAll func(ctx context.Context, paneIDs []string) map[string]string
+	Connected  func() bool
 	// Branches turns the git reader on: every poll hands it the distinct
 	// working directories of its rows, and every row is filled from what it has
 	// already read. Nothing about it is paired -- there is no second half to
@@ -158,14 +162,21 @@ type Options struct {
 
 // NewPollerWith builds a poller from Options.
 //
-// It panics if exactly one of Capture and Connected is set. Half-wired
+// It panics if only one of a capture function and Connected is set. Half-wired
 // classification is silent: captures with no liveness check fork tmux for
 // nobody, and a liveness check with no capture computes nothing, and either way
 // every state on the wire is empty forever with every test still green. That is
 // a wiring mistake worth failing loudly at startup, where it is one line to fix.
 func NewPollerWith(o Options) *Poller {
-	if (o.Capture == nil) != (o.Connected == nil) {
-		panic("tmux: Options.Capture and Options.Connected must be set together")
+	if o.Capture != nil && o.CaptureAll != nil {
+		panic("tmux: Options.CaptureAll replaces Options.Capture; set one or the other")
+	}
+	captureAll := o.CaptureAll
+	if o.Capture != nil {
+		captureAll = oneByOne(o.Capture)
+	}
+	if (captureAll == nil) != (o.Connected == nil) {
+		panic("tmux: Options.Capture (or CaptureAll) and Options.Connected must be set together")
 	}
 	if (o.Snapshot == nil) == (o.Poll == nil) {
 		// Half-wired reporting is silent: with neither there is nothing to
@@ -205,8 +216,8 @@ func NewPollerWith(o Options) *Poller {
 		// clock moves the reader's with it: they age the same poll.
 		p.git = newGitReader(osFS{}, func() time.Time { return p.nowFn() })
 	}
-	if o.Capture != nil {
-		p.capture, p.connected = o.Capture, o.Connected
+	if captureAll != nil {
+		p.captureAll, p.connected = captureAll, o.Connected
 		// Built here rather than taken from the caller: it is the poll
 		// goroutine's private memory, and two pollers sharing one would report
 		// each other's panes as having settled.
@@ -216,6 +227,19 @@ func NewPollerWith(o Options) *Poller {
 		p.reports = NewReports()
 	}
 	return p
+}
+
+// oneByOne is a CaptureAll over a function that reads one pane.
+func oneByOne(capture func(context.Context, string) (string, error)) func(context.Context, []string) map[string]string {
+	return func(ctx context.Context, paneIDs []string) map[string]string {
+		screens := make(map[string]string, len(paneIDs))
+		for _, id := range paneIDs {
+			if screen, err := capture(ctx, id); err == nil {
+				screens[id] = screen
+			}
+		}
+		return screens
+	}
 }
 
 // NewPollerFunc builds a poller over an arbitrary snapshot function. It reports
@@ -601,6 +625,15 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 	// has only just started.
 	var agents, captured []string
 	now := p.nowFn()
+	// Every capture is taken before any pane is decided, so that they can be
+	// one fork. Nothing a pane concludes bears on another's, so the order they
+	// are taken in is not evidence of anything.
+	var screens map[string]string
+	if connected {
+		if ids := p.needScreens(rows, reports, now); len(ids) > 0 {
+			screens = p.captureAll(ctx, ids)
+		}
+	}
 	for i := range rows {
 		agent := KnownAgent(rows[i].Command)
 		if agent == "" {
@@ -625,8 +658,7 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 			var blocked bool
 			var checked string
 			if connected && p.reports.NeedsScreen(rows[i].PaneID) {
-				screen, err := p.capture(ctx, rows[i].PaneID)
-				if err == nil {
+				if screen, ok := screens[rows[i].PaneID]; ok {
 					captured = append(captured, rows[i].PaneID)
 					checked = screen
 					if rep.State == StateBlocked {
@@ -692,8 +724,8 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 			// state presented as current.
 			continue
 		}
-		screen, err := p.capture(ctx, rows[i].PaneID)
-		if err != nil {
+		screen, ok := screens[rows[i].PaneID]
+		if !ok {
 			continue
 		}
 		captured = append(captured, rows[i].PaneID)
@@ -732,6 +764,25 @@ func (p *Poller) classify(ctx context.Context, rows []Row, reports map[string]st
 		// sets everChanged -- the flag that licenses a time.Now() finish stamp.
 		p.classifier.Retain(captured)
 	}
+}
+
+// needScreens is the panes classify is about to read a screen for: every agent
+// with no report in force, and those whose report has to be checked against one.
+//
+// It asks Observe the question classify asks again a moment later. Same value,
+// same instant, so the second answer is the first.
+func (p *Poller) needScreens(rows []Row, reports map[string]string, now time.Time) []string {
+	var ids []string
+	for i := range rows {
+		id := rows[i].PaneID
+		if KnownAgent(rows[i].Command) == "" {
+			continue
+		}
+		if _, ok := p.reports.Observe(id, reports[id], rows[i].Command, now); !ok || p.reports.NeedsScreen(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // applyReport writes a report that is in force into its pane's row.

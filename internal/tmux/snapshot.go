@@ -29,6 +29,9 @@ const (
 	// The generation's block, which is one line for the whole server rather
 	// than one per pane; see StartFormat.
 	startTag = "G"
+	// One line per session, for a question the poll asks before it trusts the
+	// others; see tabsAreCopies.
+	tabsTag = "T"
 )
 
 // fieldCount is how many fields a record must have to be read. It is a
@@ -380,7 +383,7 @@ func ParseRows(out string) (rows []Row, dropped int, err error) {
 		// counting them as malformed would log "skipped malformed rows" once
 		// per pane per poll forever -- which teaches the operator to ignore the
 		// one warning that means a pane really is missing.
-		if len(fields) > 0 && (fields[0] == reportTag || fields[0] == pathTag || fields[0] == startTag) {
+		if len(fields) > 0 && (fields[0] == reportTag || fields[0] == pathTag || fields[0] == startTag || fields[0] == tabsTag) {
 			continue
 		}
 		// The tag is the discriminator, not the field count. A line that is
